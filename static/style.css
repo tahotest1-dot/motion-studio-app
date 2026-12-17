@@ -57,3 +57,18 @@ footer{text-align:center;color:#7f96c4;padding:18px;font-size:14px}
 .char-list{display:flex;gap:14px;flex-wrap:wrap}.char-list figure{margin:0;text-align:center}
 .char-list img{width:90px;height:144px}.pv-char{position:absolute;bottom:64px;left:14px;width:92px}
 .pv-char img{width:100%}.preview{position:relative}.file-btn{cursor:pointer;text-decoration:underline}
+
+.assistant{border-color:#ffb300}
+.chat-log{display:flex;flex-direction:column;gap:8px;max-height:340px;overflow:auto;margin:10px 0}
+.bubble{padding:10px 14px;border-radius:16px;max-width:88%;font-size:17px;line-height:1.45}
+.bubble.me{align-self:flex-end;background:#ffb300;color:#201400;font-weight:600}
+.bubble.bot{align-self:flex-start;background:#0d1830;border:1px solid #2c4470}
+.bubble .confirm-btns{margin-top:8px;display:flex;gap:8px}
+.chat-row{display:flex;gap:8px;margin-top:10px}
+.chat-row input{flex:1;font-size:18px;padding:14px}
+.chat-row button{font-size:18px;padding:14px 18px}
+button.mic{font-size:24px;border-radius:50%;width:56px;height:56px;padding:0}
+button.mic.listening{background:#c62828;color:#fff}
+.quick button{font-size:18px;padding:16px 10px;font-weight:700}
+.speak-row{display:flex;gap:8px;align-items:center;font-size:16px}
+.speak-row input{width:auto}

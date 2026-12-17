@@ -56,7 +56,7 @@ def provider_status(order=None):
 
 def _http_json(url, payload, headers, timeout=45):
     req = urllib.request.Request(url, data=json.dumps(payload).encode(),
-                                 headers={"Content-Type": "application/json", **headers})
+                                 headers={"Content-Type": "application/json", "User-Agent": "MotionKarigor/1.0", **headers})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
@@ -193,7 +193,7 @@ def generate(topic, kind, vtype, emotion, seconds):
             attempts.append({"provider": st["id"], "result": "সফল"})
             return script, scenes, st["id"], attempts, False
         except Exception as e:  # limit/error — নীরবে পরের AI
-            attempts.append({"provider": st["id"], "result": f"ব্যর্থ/limit: {type(e).__name__}"})
+            attempts.append({"provider": st["id"], "result": f"ব্যর্থ/limit: {type(e).__name__} {getattr(e, 'code', '')}".strip()})
     script, scenes = template_fallback(topic, kind, vtype, emotion, seconds)
     return script, scenes, "template-fallback", attempts, True
 
@@ -398,6 +398,231 @@ def run_trigger(tr):
             save_store(STORE)
     return made
 
+
+# ---------- সহজ Assistant: বাংলা chat/voice command বুঝে নিজে কাজ করে ----------
+# নিয়ম: ভুল transcription থেকেও intent বোঝা; শুধু সত্যি ambiguous হলে ছোট প্রশ্ন।
+# এক নির্দেশ = পুরো শেষ করে একবার report; বারবার confirmation নয়।
+# শুধু destructive (মুছা) / publish-এর আগে একবার Bangla-তে বুঝে confirm; publish-এ Final OK gate থাকবেই।
+_BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
+_BN_NUM = {"এক":1,"দুই":2,"তিন":3,"চার":4,"পাঁচ":5,"ছয়":6,"সাত":7,"আট":8,"নয়":9,"দশ":10,
+ "এগারো":11,"বারো":12,"তেরো":13,"চৌদ্দ":14,"পনেরো":15,"ষোলো":16,"সতেরো":17,"আঠারো":18,
+ "উনিশ":19,"বিশ":20,"ত্রিশ":30,"চল্লিশ":40,"পঞ্চাশ":50,"ষাট":60,"আধা":0}
+# voice transcription-এ প্রায়ই ভুল হওয়া শব্দ -> ঠিক শব্দ (তাহসানের নিজের উদাহরণসহ)
+_FIX = {"টিকার":"ট্রিগার","টাইগার":"ট্রিগার","ত্রিগার":"ট্রিগার","ট্রিগের":"ট্রিগার","ট্রিগারটা":"ট্রিগার",
+ "বিডিও":"ভিডিও","ভিডো":"ভিডিও","ভিডিওটা":"ভিডিও","বানাউ":"বানাও","বানান":"বানাও","বানাবো":"বানাও",
+ "কার্টোন":"কার্টুন","কার্টুনটা":"কার্টুন","ইমোসন":"ইমোশন","ইমোশান":"ইমোশন","সমই":"সময়",
+ "মুচো":"মুছো","মুছে":"মুছো","মুছুন":"মুছো","বাদদাও":"বাদ","সিডিউল":"schedule","শিডিউল":"schedule",
+ "স্কেজুল":"schedule","টাইমটা":"টাইম","টপিকটা":"টপিক","বিষয়টা":"বিষয়","রেন্ডার":"render",
+ "পাবলিশ":"publish","আপলোড":"publish","পোস্ট":"publish","উত্সাহী":"উৎসাহী","উৎসাহি":"উৎসাহী",
+ "বন্ধুসুলভ":"বন্ধুসুলভ","বিস্ময়":"অবাক","সিরিয়াস":"সিরিয়াস","হাসিখুশি":"হাসিখুশি",
+ "টিউটোরিয়াল":"tutorial","খবর":"news","ডকুমেন্টারি":"documentary","বিজ্ঞাপন":"advertising",
+ "গল্প":"story","লিস্ট":"list","টপ":"list","মোশন":"motion","সকাল":"সকাল","রাত":"রাত",
+ "দুপুর":"দুপুর","বিকেল":"বিকেল","বিকাল":"বিকেল","সন্ধ্যা":"সন্ধ্যা","প্রতিদিন":"প্রতিদিন"}
+def _norm(text):
+    t = str(text or "").translate(_BN_DIGITS).lower()
+    t = re.sub(r"[।,!?;:'\"()\[\]{}]", " ", t)
+    words = [_FIX.get(w, w) for w in t.split()]
+    return " ".join(words)
+def _has(t, *keys):
+    return any(k in t for k in keys)
+def _parse_times(t):
+    """সকাল ৯টা / রাত ৯:৩০ / নয়টা / 9 baje / 21:00 — সব রকম থেকে 24h time list।"""
+    out = []
+    def add(h, m=0, period=""):
+        h, m = int(h), int(m)
+        if period in ("রাত","সন্ধ্যা","বিকেল") and h < 12: h += 12
+        if period == "দুপুর" and h < 12: h += 12
+        if period == "সকাল" and h == 12: h = 0
+        if 0 <= h <= 23 and 0 <= m <= 59:
+            v = f"{h:02d}:{m:02d}"
+            if v not in out: out.append(v)
+    for m in re.finditer(r"(সকাল|দুপুর|বিকেল|সন্ধ্যা|রাত)?\s*(\d{1,2})[:.](\d{2})", t):
+        add(m.group(2), m.group(3), m.group(1) or "")
+    for m in re.finditer(r"(সকাল|দুপুর|বিকেল|সন্ধ্যা|রাত)\s*(\d{1,2})(?:টা|টায়| baje)?", t):
+        add(m.group(2), 0, m.group(1))
+    for m in re.finditer(r"(?<!\d)(\d{1,2})\s*(?:টায়|টা(?!র)|baje|বাজে)(?!\d)", t):
+        h = int(m.group(1))
+        # period ছাড়া ১-৭টা হলে বিকেল/রাত ধরা (ভিডিও posting-এর স্বাভাবিক সময়), ৮-১২ সকাল/দুপুর যেমন আছে
+        add(h + 12 if 1 <= h <= 7 else h)
+    for word, num in _BN_NUM.items():
+        if num and re.search(rf"(সকাল|দুপুর|বিকেল|সন্ধ্যা|রাত)?\s*{word}টা", t):
+            m = re.search(rf"(সকাল|দুপুর|বিকেল|সন্ধ্যা|রাত)?\s*{word}টা", t)
+            period = m.group(1) or ""
+            if period: add(num, 0, period)
+            else: add(num + 12 if 1 <= num <= 7 else num)
+    return out
+def _emotion_of(t):
+    for e in EMOTIONS:
+        if e.split()[0] in t: return e
+    return None
+def _kind_of(t):
+    if "কার্টুন" in t or "cartoon" in t: return "cartoon"
+    if "motion" in t: return "motion"
+    return None
+def _vtype_of(t):
+    for v in VIDEO_TYPES:
+        if v in t: return v
+    if "ফোন" in t and "রিভিউ" in t: return "phone-review"
+    return None
+def _seconds_of(t):
+    m = re.search(r"(\d+)\s*(?:সেকেন্ড|second|sec)", t)
+    if m: return max(15, min(60, int(m.group(1))))
+    if "এক মিনিট" in t or "1 মিনিট" in t: return 60
+    if "আধা মিনিট" in t: return 30
+    return None
+def _defaults():
+    d = STORE["settings"].setdefault("assistant_defaults",
+        {"emotion":"উৎসাহী","kind":"motion","video_type":"tutorial","size":"9:16","seconds":30})
+    return d
+def _fmt_triggers():
+    if not STORE["triggers"]: return "এখন কোনো trigger/time সেট নেই।"
+    return "Schedule: " + " · ".join(
+        f"{x['time']} ({x.get('topic') or 'auto বিষয়'}, {x.get('count',1)}টা)" for x in STORE["triggers"])
+def _reply(reply, action="none", data=None, confirm=None, clarify=None):
+    out = {"reply": reply, "action": action, "data": data or {},
+           "needs_confirmation": bool(confirm), "needs_clarification": bool(clarify)}
+    if confirm: out["confirm"] = confirm
+    if clarify: out["clarify"] = clarify
+    with LOCK:
+        log = STORE.setdefault("assistant_log", [])
+        log.append({"at": now_str(), "action": action, "reply": reply[:300]})
+        del log[:-50]
+        save_store(STORE)
+    return out
+
+def assistant_command(raw, confirmed=False):
+    """এক নির্দেশে পুরো কাজ; destructive/publish ছাড়া confirmation নয়।"""
+    t = _norm(raw)
+    if not t:
+        return _reply("কিছু শুনতে পাইনি — আবার বলো?", clarify="কী করতে হবে?")
+    d = _defaults()
+    times = _parse_times(t)
+    emotion, kind, vtype, seconds = _emotion_of(t), _kind_of(t), _vtype_of(t), _seconds_of(t)
+    wants_delete = _has(t, "মুছো", "বাদ", "delete", "বন্ধ করো", "সরাও", "hatao")
+    wants_publish = _has(t, "publish", "আপলোড করো", "ছেড়ে দাও")
+    wants_list = _has(t, "দেখাও", "কি কি", "কী কী", "list", "dekhao", "কয়টা", "কখন")
+    wants_video = _has(t, "ভিডিও বানাও", "ভিডিও তৈরি", "video banao", "video bana", "ভিডিও করো", "বানাও")
+    wants_trigger = _has(t, "ট্রিগার", "trigger", "টাইম", "time", "schedule", "সময় সেট", "প্রতিদিন")
+
+    # --- publish: কখনো নিজে publish নয়, Final OK gate + confirm ---
+    if wants_publish:
+        if not confirmed:
+            return _reply("বুঝেছি: ভিডিও publish করতে চাও। Publish-এর আগে তোমার Final OK লাগবে, আর YouTube/Facebook এখনো যুক্ত নয় — তাই এখন publish করা যাবে না। ঠিক বুঝেছি?",
+                          action="publish_blocked", confirm={"command": raw})
+        return _reply("Publish হয়নি: YouTube/Facebook যুক্ত নয়, Final OK ছাড়া publish হবে না। ভিডিও queue-তে তৈরি রাখা আছে।",
+                      action="publish_blocked")
+
+    # --- destructive: মুছা — একবার confirm, তারপর পুরো শেষ ---
+    if wants_delete and (wants_trigger or times or _has(t, "সব")):
+        targets = [x for x in STORE["triggers"] if not times or x["time"] in times]
+        if not targets:
+            return _reply("মুছার মতো trigger পাইনি। " + _fmt_triggers(), action="trigger_delete_none")
+        if not confirmed:
+            return _reply(f"বুঝেছি: {', '.join(x['time']+'-এর trigger' for x in targets)} মুছে ফেলবো। ঠিক আছে?",
+                          action="trigger_delete_confirm", confirm={"command": raw})
+        with LOCK:
+            ids = {x["id"] for x in targets}
+            STORE["triggers"] = [x for x in STORE["triggers"] if x["id"] not in ids]
+            save_store(STORE)
+        return _reply(f"✅ মুছে ফেলেছি: {', '.join(x['time'] for x in targets)}। " + _fmt_triggers(),
+                      action="trigger_deleted", data={"deleted": sorted(ids)})
+
+    # --- trigger/time সেট (এক বা একাধিক time এক নির্দেশে) ---
+    if wants_trigger and times and not wants_list:
+        count_m = re.search(r"(\d+)\s*টা ভিডিও", t)
+        count = max(1, min(10, int(count_m.group(1)))) if count_m else 1
+        topic_m = re.search(r"বিষয়[:\s]+(.+?)(?:\s+প্রতিদিন|\s+ট্রিগার|$)", t)
+        topic = topic_m.group(1).strip()[:200] if topic_m else ""
+        made, existed = [], []
+        with LOCK:
+            for tm in times:
+                if any(x["time"] == tm for x in STORE["triggers"]):
+                    existed.append(tm); continue
+                tr = {"id": uuid.uuid4().hex[:8], "time": tm, "topic": topic,
+                      "kind": kind or d["kind"], "video_type": vtype or d["video_type"],
+                      "size": d["size"], "style": "auto",
+                      "emotion": emotion or d["emotion"], "count": count,
+                      "seconds": seconds or d["seconds"], "enabled": True}
+                STORE["triggers"].append(tr); made.append(tm)
+            STORE["triggers"].sort(key=lambda x: x["time"]); save_store(STORE)
+        parts = []
+        if made: parts.append(f"✅ Trigger সেট হয়েছে: {', '.join(made)} (প্রতিদিন, {count}টা ভিডিও, emotion {emotion or d['emotion']})")
+        if existed: parts.append(f"আগে থেকেই ছিল: {', '.join(existed)}")
+        return _reply(" ".join(parts) + "। " + _fmt_triggers(), action="trigger_added",
+                      data={"added": made, "existed": existed})
+
+    # --- schedule/trigger list ---
+    if (wants_trigger or "schedule" in t) and wants_list:
+        return _reply(_fmt_triggers(), action="trigger_list",
+                      data={"triggers": STORE["triggers"]})
+
+    # --- emotion/style/kind/type বদল (পরের ভিডিওর জন্য, বললে শেষ ভিডিওতেও) ---
+    if (emotion or kind or vtype or seconds) and _has(t, "ইমোশন", "emotion", "করো", "দাও", "বদল", "style", "স্টাইল") and not wants_video:
+        with LOCK:
+            if emotion: d["emotion"] = emotion
+            if kind: d["kind"] = kind
+            if vtype: d["video_type"] = vtype
+            if seconds: d["seconds"] = seconds
+            applied = ""
+            if _has(t, "এই ভিডিও", "শেষ ভিডিও", "এটার") and STORE["projects"]:
+                p = STORE["projects"][0]
+                if emotion: p["emotion"] = emotion
+                if kind: p["kind"] = kind
+                if vtype: p["video_type"] = vtype
+                p["updated"] = now_str(); applied = f" শেষ ভিডিওতেও বসিয়েছি ({p['topic'][:40]})।"
+            save_store(STORE)
+        return _reply(f"✅ সেট হয়েছে: emotion {d['emotion']}, ধরন {d['kind']}, type {d['video_type']}, {d['seconds']} সেকেন্ড।{applied}",
+                      action="defaults_set", data={"defaults": dict(d)})
+
+    # --- ভিডিও বানাও (বিষয়সহ / auto) ---
+    if wants_video:
+        topic = ""
+        m = re.search(r"(?:বিষয়|topic)[:\s]+(.+)$", t)
+        if m: topic = m.group(1).strip()
+        if not topic:
+            m = re.search(r"^(.+?)\s+নিয়ে\s+(?:একটা\s+)?(?:কার্টুন\s+|motion\s+)?ভিডিও", t)
+            if m: topic = m.group(1).strip()
+        if not topic:
+            m = re.search(r"ভিডিও বানাও[:\s]+(.+)$", t)
+            if m and not _has(m.group(1), "কার্টুন", "motion"): topic = m.group(1).strip()
+        auto = _has(t, "auto", "ট্রেন্ডিং", "আজকের", "নিজে বেছে", "তুমি বেছে")
+        if not topic and not auto:
+            return _reply("ভিডিও বানাবো — বিষয়টা বলো, নাকি আজকের auto বিষয়ে বানাবো?",
+                          action="video_clarify", clarify="বিষয় নাকি auto?")
+        if auto and not topic:
+            topic = "আজকের ফ্রি AI টুল আপডেট"
+        # নির্দেশের শব্দ বিষয় থেকে পরিষ্কার
+        topic = re.sub(r"\b(কার্টুন|motion|tutorial|news|story|list|documentary|advertising)\b", "", topic).strip(" -") or topic
+        p = create_project(topic[:200], kind or d["kind"], vtype or d["video_type"], d["size"],
+                           "auto", emotion or d["emotion"], seconds or d["seconds"], source="assistant")
+        with LOCK:
+            STORE["queue"].insert(0, {"id": uuid.uuid4().hex[:8], "kind": "video-package",
+                "project_id": p["id"], "topic": p["topic"],
+                "status": "তৈরি — তাহসানের OK-এর জন্য অপেক্ষা", "created": now_str()})
+            save_store(STORE)
+        return _reply(f"✅ ভিডিও তৈরি: “{p['topic']}” — {len(p['scenes'])} scene, emotion {p['emotion']}, "
+                      f"AI: {p['ai_used']}। Queue-তে আছে, তোমার OK-এর জন্য অপেক্ষা।",
+                      action="video_created", data={"project_id": p["id"], "topic": p["topic"],
+                      "scenes": len(p["scenes"]), "ai_used": p["ai_used"]})
+
+    # --- status/help/project list ---
+    if _has(t, "status", "অবস্থা", "কি চলছে", "কী চলছে"):
+        ready = [p["name"] for p in provider_status(STORE["settings"]["provider_order"]) if p["key_set"]]
+        return _reply(f"AI চালু: {', '.join(ready) if ready else 'key নেই, template draft চলবে'}। "
+                      f"Project {len(STORE['projects'])}টা, queue {len(STORE['queue'])}টা। " + _fmt_triggers(),
+                      action="status")
+    if _has(t, "project", "প্রজেক্ট") and wants_list:
+        if not STORE["projects"]: return _reply("এখনো কোনো project নেই।", action="project_list")
+        return _reply("Project: " + " · ".join(p["topic"][:40] for p in STORE["projects"][:5]),
+                      action="project_list", data={"projects": [p["id"] for p in STORE["projects"][:5]]})
+    if _has(t, "help", "সাহায্য", "কি পারো", "কী পারো", "কিভাবে"):
+        return _reply("বললেই হবে: “সকাল ৯টা আর রাত ৯টায় trigger সেট করো”, “ফ্রি AI নিয়ে ভিডিও বানাও”, "
+                      "“কার্টুন ভিডিও বানাও, emotion হাসিখুশি”, “schedule দেখাও”, “রাত ৯টার trigger মুছো”।",
+                      action="help")
+    # সত্যি ambiguous — ভুল কাজ না করে ছোট প্রশ্ন
+    return _reply(f"ঠিক বুঝিনি: “{str(raw)[:60]}” — ভিডিও বানাবো, trigger সেট করবো, নাকি schedule দেখাবো?",
+                  action="clarify", clarify="ভিডিও / trigger / schedule?")
+
 # ---------- HTTP ----------
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
@@ -441,7 +666,7 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"app": APP_NAME, "time_dhaka": now_str(),
                 "providers": provider_status(STORE["settings"]["provider_order"]),
                 "styles": len(STYLES), "projects": len(STORE["projects"]),
-                "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"])})
+                "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"]), "assistant": True, "assistant_defaults": _defaults()})
         if path == "/api/bootstrap":
             order = STORE["settings"]["style_order"]
             styles = sorted(STYLES, key=lambda s: order.index(s["id"]) if s["id"] in order else 99)
@@ -571,7 +796,7 @@ class H(BaseHTTPRequestHandler):
             with LOCK:
                 f.write_text(json.dumps(STORE, ensure_ascii=False, indent=1), encoding="utf-8")
             return self._send(201, {"backup": str(f), "projects": len(STORE["projects"]),
-                                    "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"])})
+                                    "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"]), "assistant": True, "assistant_defaults": _defaults()})
         if path == "/api/store/import":
             if not isinstance(b.get("projects"), list):
                 return self._send(400, {"error": "ঠিক store JSON লাগবে"})
@@ -599,6 +824,11 @@ class H(BaseHTTPRequestHandler):
             if not tr:
                 return self._send(404, {"error": "trigger নেই"})
             return self._send(200, {"made_project_ids": run_trigger(tr)})
+        if path == "/api/assistant":
+            text = str(b.get("text", "")).strip()
+            if not text:
+                return self._send(400, {"error": "কিছু বলো/লেখো"})
+            return self._send(200, assistant_command(text, confirmed=bool(b.get("confirmed"))))
         if path in ("/api/settings", "/api/agent/arrange"):
             # drag-drop সাজানো মানুষও পারবে, agent-ও পারবে (একই কাঠামো)
             with LOCK:

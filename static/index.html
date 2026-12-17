@@ -20,6 +20,25 @@
 <div id="toast"></div>
 <main id="sections">
 
+<section class="card assistant" data-section="assistant">
+  <h2>🤖 Assistant — বললেই কাজ হবে</h2>
+  <p class="muted">মুখে বলো বা লেখো। যেমন: “সকাল ৯টা আর রাত ৯টায় টিকার সেট করো” · “ফ্রি AI নিয়ে ভিডিও বানাও” · “schedule দেখাও”</p>
+  <div id="chatLog" class="chat-log" aria-live="polite"></div>
+  <div class="row btns quick">
+    <button data-q="আজকের auto বিষয়ে ভিডিও বানাও">🎬 ভিডিও বানাও</button>
+    <button data-q="সকাল ৯টা দুপুর ১টা বিকেল ৫টা রাত ৯টায় trigger সেট করো">⏰ প্রতিদিন ৪ time সেট</button>
+    <button data-q="schedule দেখাও">📋 Schedule দেখাও</button>
+    <button data-q="status">✅ অবস্থা দেখাও</button>
+  </div>
+  <div class="chat-row">
+    <button id="micBtn" class="mic" title="মুখে বলো">🎙</button>
+    <input id="chatInput" placeholder="এখানে লেখো… যেমন: রাত ৯টায় trigger সেট করো" autocomplete="off">
+    <button id="chatSend" class="primary">পাঠাও</button>
+  </div>
+  <label class="speak-row"><input type="checkbox" id="speakToggle" checked> 🔊 Assistant মুখে উত্তর বলবে</label>
+  <p id="voiceNote" class="muted"></p>
+</section>
+
 <section class="card" data-section="new">
   <h2><span class="handle" title="টেনে সাজান">⠿</span> নতুন ভিডিও</h2>
   <label>ভিডিওর বিষয়</label>

@@ -290,3 +290,50 @@ $("addTriggerBtn").onclick=async()=>{
 };
 
 load().catch(e=>{ $("aiBadge").textContent="সমস্যা: "+e.message; });
+
+/* ---------- Assistant: বাংলা chat + voice (bn-BD), fallback text ---------- */
+function bubble(text, who){
+  const d=document.createElement("div"); d.className="bubble "+who; d.textContent=text;
+  $("chatLog").appendChild(d); $("chatLog").scrollTop=$("chatLog").scrollHeight; return d;
+}
+function speak(text){
+  if(!$("speakToggle").checked || !("speechSynthesis" in window)) return;
+  try{ speechSynthesis.cancel();
+    const u=new SpeechSynthesisUtterance(text); u.lang="bn-BD";
+    const v=speechSynthesis.getVoices().find(v=>v.lang&&v.lang.startsWith("bn"));
+    if(v) u.voice=v; speechSynthesis.speak(u); }catch(e){}
+}
+async function askAssistant(text, confirmed=false){
+  if(!confirmed) bubble(text,"me");
+  try{
+    const out=await api("/api/assistant","POST",{text,confirmed});
+    const b=bubble(out.reply,"bot"); speak(out.reply);
+    if(out.needs_confirmation){
+      const row=document.createElement("div"); row.className="confirm-btns";
+      const yes=document.createElement("button"); yes.className="primary"; yes.textContent="✅ হ্যাঁ, ঠিক আছে";
+      const no=document.createElement("button"); no.textContent="না, বাদ দাও";
+      yes.onclick=()=>{row.remove(); askAssistant(text,true);};
+      no.onclick=()=>{row.remove(); bubble("ঠিক আছে, কিছু করিনি।","bot");};
+      row.append(yes,no); b.appendChild(row);
+    }
+    load();  // proof: schedule/project/queue সঙ্গে সঙ্গে update
+  }catch(e){ bubble("সমস্যা: "+e.message,"bot"); }
+}
+$("chatSend").onclick=()=>{ const v=$("chatInput").value.trim(); if(!v)return;
+  $("chatInput").value=""; askAssistant(v); };
+$("chatInput").addEventListener("keydown",e=>{ if(e.key==="Enter") $("chatSend").click(); });
+document.querySelectorAll("[data-q]").forEach(b=>b.onclick=()=>askAssistant(b.dataset.q));
+(function voice(){
+  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!SR){ $("voiceNote").textContent="এই browser-এ voice শোনা যাবে না — লিখে বললেই হবে। (Chrome-এ voice চলবে)";
+    $("micBtn").disabled=true; return; }
+  const rec=new SR(); rec.lang="bn-BD"; rec.interimResults=false;
+  rec.onresult=e=>{ const said=e.results[0][0].transcript;
+    $("micBtn").classList.remove("listening"); askAssistant(said); };
+  rec.onerror=()=>{ $("micBtn").classList.remove("listening");
+    $("voiceNote").textContent="শুনতে পাইনি — আবার 🎙 চাপো, বা লিখে বলো।"; };
+  rec.onend=()=>$("micBtn").classList.remove("listening");
+  $("micBtn").onclick=()=>{ try{ rec.start(); $("micBtn").classList.add("listening");
+    $("voiceNote").textContent="শুনছি… বলো"; }catch(e){} };
+})();
+bubble("আসসালামু আলাইকুম! আমি তোমার assistant। বলো কী করতে হবে — trigger সেট, ভিডিও বানানো, schedule দেখা, সব আমি করবো।","bot");
