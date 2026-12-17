@@ -1,1 +1,47 @@
-# motion-studio-app
+# মোশন কারিগর (placeholder নাম) — আলাদা Motion Studio অ্যাপ, Phase 1
+
+তাহসান Ahmmed-এর নিজের অ্যাপ। Master Agent থেকে সম্পূর্ণ আলাদা (আলাদা নাম/link/install হবে)।
+ওদের Magic Motion Studio-এর মতো feature/flow, নিজের design, সম্পূর্ণ ফ্রি route।
+Login/license আপাতত নেই (তাহসানের সিদ্ধান্ত)।
+
+## চালানো (local)
+```
+python3 server.py            # http://127.0.0.1:8765
+PORT=9000 python3 server.py  # অন্য port
+python3 tests/test_app.py    # 22টা test
+```
+কোনো package install লাগে না — Python stdlib only।
+
+## যা আছে (Phase 1, test করা)
+- নতুন ভিডিও: বিষয়, ধরন (মোশন/2.5D কার্টুন), type, size (16:9/9:16/1:1/4:5), emotion, প্রথম ১২টা style
+- এক চাপে তৈরি: copy-paste নেই, AI অ্যাপের ভিতরে
+- AI rotation: Gemini → Groq → OpenRouter → Z.AI → Cloudflare (env key থাকলেই চালু;
+  key না থাকলে সৎভাবে "key নেই" দেখায়)। একটার limit শেষ হলে পরেরটা ধরে।
+  সব ব্যর্থ হলে template fallback draft + queue-তে ai-retry — কাজ থামে না।
+- Editor: লেখা/রঙ/style/scene/সময়/voice/music/logo বাটনে বদল, scene যোগ/বাদ/ক্রম,
+  Undo/Redo, animated preview, stage-gate (Final OK ছাড়া publish নয়)
+- Trigger/time: যত খুশি যোগ/বাদ, প্রতিটায় type/style/emotion/সংখ্যা, দৈনিক ৪–৫ ভিডিও queue,
+  Asia/Dhaka সময়ে scheduler নিজে চালায়, "এখনই চালাও"-ও আছে
+- Drag-drop: style card, AI card, পুরো section টেনে সাজানো; agent-এর জন্য
+  `POST /api/agent/arrange` (provider_order/style_order/section_order)
+- Export: Remotion scene JSON (remotion-template-এর একই কাঠামো, Phase 0 proof-এর ভিত্তি)
+- PWA manifest (install-এর ভিত্তি), সহজ বাংলা UI, ফোন-বান্ধব
+
+## AI key (env, code-এ কখনো নয়)
+`GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `ZAI_API_KEY`,
+`CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID`। ঐচ্ছিক model env:
+`GEMINI_MODEL`, `GROQ_MODEL`, `OPENROUTER_MODEL`, `ZAI_MODEL`, `CLOUDFLARE_MODEL`।
+জানা অবস্থা: Gemini+Groq-এর key আছে (Master Agent-এ), বাকিগুলোর key এলে চালু হবে।
+
+## Proof
+- `tests/test_app.py` — 22 test, দুইবার চালিয়ে pass (key ছাড়া fallback পথসহ)
+- `proof/export-sample.json` — অ্যাপ থেকে export করা আসল scene JSON
+- `proof/preview-frame.png` — ওই JSON দিয়ে Remotion-এ render করা আসল frame (বাংলা যুক্তাক্ষর ঠিক)
+- Phase 0 MP4: `../remotion-template/out/motion-studio-sample.mp4` (1080×1920, 13.5s)
+
+## এখনো বাকি (সৎ তালিকা)
+- Deploy হয়নি — তাহসানের permission লাগবে (নতুন repo + Render free service + env key বসানো)
+- আসল AI key দিয়ে live script test (deploy-এর পর, key env-এ বসলে)
+- Voice/music আসল audio বসানো (Phase 3), 2.5D cartoon character/lip-sync (Phase 4),
+  বাকি ৬০টা style (Phase 2), render queue থেকে auto MP4 (GitHub token লাগবে),
+  স্থায়ী storage (Drive), PWA icon/service worker, অ্যাপের final নাম

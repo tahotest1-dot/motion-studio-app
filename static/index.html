@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>মোশন কারিগর — বাংলা ভিডিও স্টুডিও</title>
+<link rel="manifest" href="/manifest.json">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="logo-mark">▶</div>
+  <div>
+    <h1 id="appName">মোশন কারিগর</h1>
+    <p>বিষয় লিখলেই বাংলা ভিডিও — copy-paste ছাড়া, সম্পূর্ণ ফ্রি</p>
+  </div>
+  <div id="aiBadge" class="badge">AI যাচাই হচ্ছে…</div>
+</header>
+<div id="toast"></div>
+<main id="sections">
+
+<section class="card" data-section="new">
+  <h2><span class="handle" title="টেনে সাজান">⠿</span> নতুন ভিডিও</h2>
+  <label>ভিডিওর বিষয়</label>
+  <textarea id="topic" rows="2" placeholder="যেমন: ফ্রি AI দিয়ে মোশন ভিডিও বানানো শিখুন"></textarea>
+  <div class="row">
+    <div><label>ধরন</label>
+      <select id="kind"><option value="motion">মোশন গ্রাফিক্স</option><option value="cartoon">2.5D কার্টুন</option></select></div>
+    <div><label>ভিডিও type</label><select id="vtype"></select></div>
+    <div><label>Size</label><select id="size"></select></div>
+    <div><label>Emotion</label><select id="emotion"></select></div>
+    <div><label>দৈর্ঘ্য (সেকেন্ড)</label>
+      <select id="seconds"><option>15</option><option selected>30</option><option>45</option><option>60</option></select></div>
+  </div>
+  <label>Style বাছুন (কার্ড টেনে সাজানো যায়)</label>
+  <div id="styleGrid" class="style-grid"></div>
+  <button id="createBtn" class="primary big">🎬 এক চাপে ভিডিও বানাও</button>
+  <p id="progress" class="progress"></p>
+</section>
+
+<section class="card" data-section="projects">
+  <h2><span class="handle">⠿</span> আমার প্রজেক্ট</h2>
+  <div id="projectList" class="project-list"></div>
+</section>
+
+<section class="card" data-section="editor">
+  <h2><span class="handle">⠿</span> Editor ও Preview</h2>
+  <div id="editorEmpty" class="muted">আগে একটা ভিডিও বানান বা প্রজেক্ট খুলুন।</div>
+  <div id="editorBody" hidden>
+    <div class="editor-grid">
+      <div class="preview-wrap">
+        <div id="preview" class="preview">
+          <div id="pvLogo" class="pv-logo"></div>
+          <div id="pvKicker" class="pv-kicker"></div>
+          <div id="pvIcon" class="pv-icon">✦</div>
+          <div id="pvTitle" class="pv-title"></div>
+          <div id="pvSub" class="pv-sub"></div>
+          <div id="pvCaption" class="pv-caption"></div>
+        </div>
+        <div class="row btns">
+          <button id="playBtn">▶ Preview চালাও</button>
+          <button id="undoBtn">↩ Undo</button>
+          <button id="redoBtn">↪ Redo</button>
+        </div>
+        <p id="pvMeta" class="muted"></p>
+        <label>ধাপ (stage-gate)</label>
+        <select id="stage">
+          <option value="script">Script — OK বাকি</option>
+          <option value="scene">Scene — OK বাকি</option>
+          <option value="voice">Voice — OK বাকি</option>
+          <option value="draft">Draft — OK বাকি</option>
+          <option value="packaging">Packaging — OK বাকি</option>
+          <option value="final_ok">✅ Final OK দেওয়া হয়েছে</option>
+        </select>
+        <div class="row btns">
+          <button id="exportBtn">⬇ Export (scene JSON)</button>
+          <button id="renderBtn" class="primary">🎞 Render queue-তে দাও</button>
+        </div>
+        <p class="muted">Render হয় Remotion দিয়ে (Phase 0 proof হয়ে গেছে)। Final OK ছাড়া publish হবে না।</p>
+      </div>
+      <div class="edit-panel">
+        <div class="row">
+          <div><label>Style বদলান</label><select id="edStyle"></select></div>
+          <div><label>Size</label><select id="edSize"></select></div>
+        </div>
+        <div class="row">
+          <div><label>পেছনের রঙ</label><input type="color" id="cBg"></div>
+          <div><label>লেখার রঙ</label><input type="color" id="cText"></div>
+          <div><label>Accent রঙ</label><input type="color" id="cAccent"></div>
+        </div>
+        <div class="row">
+          <div><label>Voice</label><select id="edVoice"></select></div>
+          <div><label>Music</label><select id="edMusic"></select></div>
+          <div><label>Music volume</label><input type="range" id="edMusicVol" min="0" max="100"></div>
+        </div>
+        <div class="row">
+          <div><label>Logo লেখা</label><input id="logoText" placeholder="যেমন: The Digital Creator"></div>
+          <div><label>Logo ছবি</label><input type="file" id="logoFile" accept="image/*"></div>
+          <div><label>Logo কোণ</label>
+            <select id="logoCorner"><option value="top-right">উপরে ডানে</option>
+            <option value="top-left">উপরে বামে</option><option value="bottom-right">নিচে ডানে</option>
+            <option value="bottom-left">নিচে বামে</option></select></div>
+        </div>
+        <label>Script (voiceover লেখা)</label>
+        <textarea id="edScript" rows="3"></textarea>
+        <h3>Scene-গুলো (ট্যাপ করে বাছুন)</h3>
+        <div id="sceneList"></div>
+        <button id="addSceneBtn">＋ নতুন scene যোগ করো</button>
+        <div id="sceneEdit" class="scene-edit">
+          <div class="row">
+            <div><label>উপরের ছোট লেখা</label><input id="scKicker"></div>
+            <div><label>সময় (সেকেন্ড)</label><input id="scSeconds" type="number" min="1.5" max="12" step="0.5"></div>
+          </div>
+          <label>বড় লেখা</label><input id="scTitle">
+          <label>নিচের লেখা</label><input id="scSub">
+          <label>Voice-এ যা বলা হবে</label><input id="scVoice">
+          <div class="row">
+            <div><label>Layout</label><select id="scLayout"></select></div>
+            <div><label>Icon</label><select id="scIcon"></select></div>
+            <div><label>Emotion</label><select id="scEmotion"></select></div>
+          </div>
+          <div class="row btns">
+            <button id="scUp">⬆ উপরে</button><button id="scDown">⬇ নিচে</button>
+            <button id="scDelete" class="danger">🗑 Scene মুছুন</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="card" data-section="triggers">
+  <h2><span class="handle">⠿</span> Trigger / Time — প্রতিদিন automatic ভিডিও</h2>
+  <p class="muted">যত খুশি time যোগ করা যাবে। প্রতিটা time-এ ভিডিও তৈরি হয়ে queue-তে জমবে, আপনার OK-এর জন্য অপেক্ষা করবে।</p>
+  <div class="row">
+    <div><label>সময় (ঢাকা)</label><input type="time" id="trTime" value="09:00"></div>
+    <div><label>বিষয় (খালি রাখলে auto)</label><input id="trTopic" placeholder="বিষয়"></div>
+    <div><label>ধরন</label><select id="trKind"><option value="motion">মোশন</option><option value="cartoon">কার্টুন</option></select></div>
+    <div><label>Type</label><select id="trVtype"></select></div>
+    <div><label>Style</label><select id="trStyle"></select></div>
+    <div><label>Emotion</label><select id="trEmotion"></select></div>
+    <div><label>কয়টা ভিডিও</label><input type="number" id="trCount" value="1" min="1" max="10"></div>
+  </div>
+  <button id="addTriggerBtn" class="primary">＋ আরেকটা time যোগ করো</button>
+  <div id="triggerList"></div>
+</section>
+
+<section class="card" data-section="queue">
+  <h2><span class="handle">⠿</span> Queue — তৈরি কাজের লাইন</h2>
+  <div id="queueList"></div>
+</section>
+
+<section class="card" data-section="ai">
+  <h2><span class="handle">⠿</span> AI অবস্থা (টেনে ক্রম সাজান)</h2>
+  <p class="muted">একটার limit শেষ হলে পরেরটা নিজে ধরবে। সব শেষ হলে template দিয়ে draft হবে আর queue-তে retry থাকবে — কাজ থামবে না।</p>
+  <div id="providerList" class="provider-list"></div>
+</section>
+
+</main>
+<footer>নিজের অ্যাপ, নিজের design — সম্পূর্ণ ফ্রি route-এ চলবে। Login/license আপাতত নেই।</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>
