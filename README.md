@@ -9,11 +9,12 @@ Login/license আপাতত নেই (তাহসানের সিদ্�
 python3 server.py            # http://127.0.0.1:8765
 PORT=9000 python3 server.py  # অন্য port
 python3 tests/test_app.py    # 22টা test
+python3 tests/test_phase234.py  # 24টা test (renderসহ, সময় লাগে)
 ```
 কোনো package install লাগে না — Python stdlib only।
 
-## যা আছে (Phase 1, test করা)
-- নতুন ভিডিও: বিষয়, ধরন (মোশন/2.5D কার্টুন), type, size (16:9/9:16/1:1/4:5), emotion, প্রথম ১২টা style
+## যা আছে (test করা)
+- নতুন ভিডিও: বিষয়, ধরন (মোশন/2.5D কার্টুন), type, size (16:9/9:16/1:1/4:5), emotion, ৭২টা style — **হাতে বাছাই নেই, AI বিষয়/type/emotion দেখে নিজে বাছে**
 - এক চাপে তৈরি: copy-paste নেই, AI অ্যাপের ভিতরে
 - AI rotation: Gemini → Groq → OpenRouter → Z.AI → Cloudflare (env key থাকলেই চালু;
   key না থাকলে সৎভাবে "key নেই" দেখায়)। একটার limit শেষ হলে পরেরটা ধরে।
@@ -39,9 +40,23 @@ python3 tests/test_app.py    # 22টা test
 - `proof/preview-frame.png` — ওই JSON দিয়ে Remotion-এ render করা আসল frame (বাংলা যুক্তাক্ষর ঠিক)
 - Phase 0 MP4: `../remotion-template/out/motion-studio-sample.mp4` (1080×1920, 13.5s)
 
+- ৭২ style (৮ category×৯) gallery view-only, AI auto-select + style অনুযায়ী music
+- Voice: ৬ profile, clone-এর ৫ emotion sample slot, emotion tone, scene sync;
+  key/sample ছাড়া guide-voice fallback (আসল বাংলা TTS/clone key/sample এলে)
+- Music: নিজের synth ৮ track (copyright-free), auto-duck, fade/loop
+- Cartoon 2.5D: ৬ character SVG, মুখ/পলক/ভঙ্গি, ৮ background, parallax কাঠামো,
+  দুই চরিত্রের সংলাপ, approximate lip-sync
+- Render queue → local Remotion আসল MP4 + download; সব size export কাঠামো
+- স্থায়ী storage: file store + backup/export/import, restart-এ টিকে থাকে
+- PWA icon (192/512) + service worker; নাম placeholder-ই
+
+## Proof (আরও)
+- `tests/test_phase234.py` — 24 test, বারবার চালিয়ে pass (আসল MP4 renderসহ)
+- `proof/cartoon-render.mp4` — queue থেকে তৈরি MP4 (1080×1920, 30fps, 5.1s)
+- `proof/cartoon-frame.png` — ওই MP4-এর frame, character+মুখ+বাংলা লেখা দেখা যায়
+
 ## এখনো বাকি (সৎ তালিকা)
-- Deploy হয়নি — তাহসানের permission লাগবে (নতুন repo + Render free service + env key বসানো)
-- আসল AI key দিয়ে live script test (deploy-এর পর, key env-এ বসলে)
-- Voice/music আসল audio বসানো (Phase 3), 2.5D cartoon character/lip-sync (Phase 4),
-  বাকি ৬০টা style (Phase 2), render queue থেকে auto MP4 (GitHub token লাগবে),
-  স্থায়ী storage (Drive), PWA icon/service worker, অ্যাপের final নাম
+- Deploy হয়নি — permission অনুযায়ী নতুন repo + Render free service + env key বসানো বাকি
+- আসল AI key দিয়ে live script/TTS test (key env-এ বসলে); clone sample ৫টা বাকি
+- সব size-এ MP4 render test, 60fps/quality option, thumbnail export বাকি
+- Drive স্থায়ী storage, অ্যাপের final নাম, তাহসানের ফোনে দেখে OK বাকি

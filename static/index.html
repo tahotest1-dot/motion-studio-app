@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>মোশন কারিগর — বাংলা ভিডিও স্টুডিও</title>
 <link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/static/icon-192.png">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -32,7 +33,7 @@
     <div><label>দৈর্ঘ্য (সেকেন্ড)</label>
       <select id="seconds"><option>15</option><option selected>30</option><option>45</option><option>60</option></select></div>
   </div>
-  <label>Style বাছুন (কার্ড টেনে সাজানো যায়)</label>
+  <p class="muted">🎨 Style হাতে বাছতে হবে না — বিষয়, type আর emotion দেখে AI নিজে মানানসই style বেছে নেবে (৭২টা style থেকে)।</p>
   <div id="styleGrid" class="style-grid"></div>
   <button id="createBtn" class="primary big">🎬 এক চাপে ভিডিও বানাও</button>
   <p id="progress" class="progress"></p>
@@ -55,7 +56,7 @@
           <div id="pvIcon" class="pv-icon">✦</div>
           <div id="pvTitle" class="pv-title"></div>
           <div id="pvSub" class="pv-sub"></div>
-          <div id="pvCaption" class="pv-caption"></div>
+          <div id="pvChar" class="pv-char"></div><div id="pvCaption" class="pv-caption"></div>
         </div>
         <div class="row btns">
           <button id="playBtn">▶ Preview চালাও</button>
@@ -74,13 +75,15 @@
         </select>
         <div class="row btns">
           <button id="exportBtn">⬇ Export (scene JSON)</button>
-          <button id="renderBtn" class="primary">🎞 Render queue-তে দাও</button>
+          <button id="audioBtn">🎙 Voice+Music বানাও</button>
+          <button id="renderBtn" class="primary">🎞 MP4 Render করো</button>
+          <button id="mp4Btn">⬇ MP4 Download</button>
         </div>
         <p class="muted">Render হয় Remotion দিয়ে (Phase 0 proof হয়ে গেছে)। Final OK ছাড়া publish হবে না।</p>
       </div>
       <div class="edit-panel">
         <div class="row">
-          <div><label>Style বদলান</label><select id="edStyle"></select></div>
+          <div><label>AI-এর বাছা style</label><input id="edStyleName" readonly></div>
           <div><label>Size</label><select id="edSize"></select></div>
         </div>
         <div class="row">
@@ -129,6 +132,18 @@
   </div>
 </section>
 
+<section class="card" data-section="voice">
+  <h2><span class="handle">⠿</span> Voice, Music ও Cartoon</h2>
+  <div id="voiceInfo" class="muted"></div>
+  <h3>আমার clone voice sample (৫টা emotion)</h3>
+  <div id="cloneList"></div>
+  <h3>Music library (নিজের তৈরি, copyright-free)</h3>
+  <div id="musicList"></div>
+  <h3>Cartoon চরিত্র</h3>
+  <div id="charList" class="char-list"></div>
+  <p class="muted">Lip-sync শব্দের জোর অনুযায়ী মুখ নড়ে (approximate)। Voice চললে music নিজে কমে (auto-duck)।</p>
+</section>
+
 <section class="card" data-section="triggers">
   <h2><span class="handle">⠿</span> Trigger / Time — প্রতিদিন automatic ভিডিও</h2>
   <p class="muted">যত খুশি time যোগ করা যাবে। প্রতিটা time-এ ভিডিও তৈরি হয়ে queue-তে জমবে, আপনার OK-এর জন্য অপেক্ষা করবে।</p>
@@ -137,7 +152,7 @@
     <div><label>বিষয় (খালি রাখলে auto)</label><input id="trTopic" placeholder="বিষয়"></div>
     <div><label>ধরন</label><select id="trKind"><option value="motion">মোশন</option><option value="cartoon">কার্টুন</option></select></div>
     <div><label>Type</label><select id="trVtype"></select></div>
-    <div><label>Style</label><select id="trStyle"></select></div>
+    
     <div><label>Emotion</label><select id="trEmotion"></select></div>
     <div><label>কয়টা ভিডিও</label><input type="number" id="trCount" value="1" min="1" max="10"></div>
   </div>
@@ -159,5 +174,6 @@
 </main>
 <footer>নিজের অ্যাপ, নিজের design — সম্পূর্ণ ফ্রি route-এ চলবে। Login/license আপাতত নেই।</footer>
 <script src="/static/app.js"></script>
+<script>if("serviceWorker" in navigator)navigator.serviceWorker.register("/static/sw.js").catch(()=>{});</script>
 </body>
 </html>

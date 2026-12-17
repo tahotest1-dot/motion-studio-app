@@ -7,7 +7,7 @@ AI: Gemini -> Groq -> OpenRouter -> Z.AI -> Cloudflare rotation (env key থা�
 সব limit শেষ / key না থাকলে template fallback দিয়ে draft + queue-তে retry — কাজ থামবে না।
 কোনো আসল key এই code-এ নেই; সব env থেকে পড়ে।
 """
-import json, os, re, threading, time, urllib.request, urllib.error, uuid
+import base64, json, os, re, shutil, subprocess, threading, time, urllib.request, urllib.error, uuid
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,29 +16,17 @@ from zoneinfo import ZoneInfo
 BASE = Path(__file__).resolve().parent
 DATA_FILE = Path(os.environ.get("MOTION_DATA", BASE / "data" / "store.json"))
 TZ = ZoneInfo("Asia/Dhaka")
+import sys; sys.path.insert(0, str(BASE))
+from studio_data import (STYLES, VOICE_PROFILES, VOICES, MUSIC_TRACKS, MUSICS,
+    CLONE_SLOTS, CHARACTERS, BACKGROUNDS, MOUTH_STATES, character_svg)
+import audio_engine
 LOCK = threading.Lock()
 
 APP_NAME = os.environ.get("APP_NAME", "মোশন কারিগর")  # placeholder নিজের নাম; তাহসান পরে final করবে
 
-# ---------- প্রথম ১২টা style (03 document-এর ৭২টার মধ্যে প্রতি category থেকে অন্তত ১টা) ----------
-STYLES = [
-    {"id": "neon-circuit",   "name": "Neon Circuit",   "category": "Tech/AI",    "bg": "#06121f", "bg2": "#0b2a3f", "text": "#ffffff", "accent": "#2effa8", "anim": "pop"},
-    {"id": "clean-saas",     "name": "Clean SaaS",     "category": "Tech/AI",    "bg": "#f4f8ff", "bg2": "#dbe9ff", "text": "#12233f", "accent": "#2470ff", "anim": "fade"},
-    {"id": "big-sale-burst", "name": "Big Sale Burst", "category": "Promo",      "bg": "#c4001d", "bg2": "#ff5a00", "text": "#ffffff", "accent": "#ffd400", "anim": "pop"},
-    {"id": "eid-festive",    "name": "Eid Festive",    "category": "Promo",      "bg": "#063d2a", "bg2": "#0a6b45", "text": "#fff8e6", "accent": "#f5c542", "anim": "slide"},
-    {"id": "breaking-bar",   "name": "Breaking Bar",   "category": "News",       "bg": "#101418", "bg2": "#1d2733", "text": "#ffffff", "accent": "#ff2e2e", "anim": "slide"},
-    {"id": "calm-update",    "name": "Calm Update",    "category": "News",       "bg": "#e8f2fb", "bg2": "#c3ddf5", "text": "#14324f", "accent": "#1f7ac2", "anim": "fade"},
-    {"id": "chalkboard",     "name": "Chalkboard",     "category": "Education",  "bg": "#1e4634", "bg2": "#2a5c45", "text": "#ffffff", "accent": "#ffe98a", "anim": "type"},
-    {"id": "kids-learning",  "name": "Kids Learning",  "category": "Education",  "bg": "#fff3d6", "bg2": "#ffd9ec", "text": "#3a2a6b", "accent": "#ff7a1a", "anim": "pop"},
-    {"id": "storybook-soft", "name": "Storybook Soft", "category": "Cartoon",    "bg": "#fdf0dc", "bg2": "#f7d9b0", "text": "#4a2f1b", "accent": "#e0672a", "anim": "fade"},
-    {"id": "village-day",    "name": "Village Day",    "category": "Cartoon",    "bg": "#bfe8ff", "bg2": "#8fd694", "text": "#173d1e", "accent": "#ff9f1c", "anim": "slide"},
-    {"id": "cinematic-dark", "name": "Cinematic Dark", "category": "Documentary","bg": "#0a0a0c", "bg2": "#23232b", "text": "#f5f0e6", "accent": "#c9a45c", "anim": "fade"},
-    {"id": "bold-caption",   "name": "Bold Caption",   "category": "Social",     "bg": "#111111", "bg2": "#2b2b2b", "text": "#ffffff", "accent": "#ffe600", "anim": "pop"},
-]
+# ---------- ৭২টা style (studio_data.py, নিজের design) ----------
 STYLE_BY_ID = {s["id"]: s for s in STYLES}
 SIZES = {"9:16": [1080, 1920], "16:9": [1920, 1080], "1:1": [1080, 1080], "4:5": [1080, 1350]}
-VOICES = ["বাংলা বন্ধুসুলভ (Gemini/Google free)", "বাংলা সংবাদ ধাঁচ", "আমার clone voice (সীমিত)", "কার্টুন চরিত্র ১", "কার্টুন চরিত্র ২"]
-MUSICS = ["Energetic Promo", "Startup Pop", "Calm Ambient", "Festive Beat", "কোনো music নয়"]
 EMOTIONS = ["উৎসাহী", "বন্ধুসুলভ", "অবাক", "সিরিয়াস", "হাসিখুশি CTA"]
 VIDEO_TYPES = ["tutorial", "news", "list", "documentary", "phone-review", "advertising", "story"]
 LAYOUTS = ["text", "text-icon", "text-image", "chart", "phone"]
@@ -152,10 +140,10 @@ def template_fallback(topic, kind, vtype, emotion, seconds):
 
 # ---------- Store ----------
 def default_store():
-    return {"projects": [], "triggers": [], "queue": [],
+    return {"projects": [], "triggers": [], "queue": [], "custom_styles": [], "favorites": [],
             "settings": {"provider_order": [p["id"] for p in PROVIDERS],
                          "style_order": [s["id"] for s in STYLES],
-                         "section_order": ["new", "projects", "editor", "triggers", "queue", "ai"]}}
+                         "section_order": ["new", "projects", "editor", "voice", "triggers", "queue", "ai"]}}
 
 def load_store():
     if DATA_FILE.exists():
@@ -196,20 +184,55 @@ def generate(topic, kind, vtype, emotion, seconds):
     script, scenes = template_fallback(topic, kind, vtype, emotion, seconds)
     return script, scenes, "template-fallback", attempts, True
 
+
+# ---------- AI auto style বাছাই (হাতে বাছার option নেই — তাহসানের সিদ্ধান্ত) ----------
+_STYLE_KEYWORDS = {
+ "Promo": ["অফার","ছাড়","ঈদ","বিক্রি","দাম","offer","sale","discount","eid","price","কিনুন"],
+ "News": ["খবর","আপডেট","ব্রেকিং","news","update","ঘোষণা","সতর্ক"],
+ "Education": ["শিখুন","শেখা","কোর্স","পরীক্ষা","tutorial","learn","course","কীভাবে","ধাপ"],
+ "Cartoon": ["গল্প","কার্টুন","story","cartoon","বন্ধু","রূপকথা"],
+ "Documentary": ["ইতিহাস","তথ্য","documentary","বিজ্ঞান","মানচিত্র","জীবনী"],
+ "Tech/AI": ["ai","টেক","অ্যাপ","সফটওয়্যার","chatgpt","gemini","claude","মোবাইল","ফোন","phone"],
+ "Social": ["রিল","শর্ট","viral","reel","shorts","মজা","top","সেরা"],
+ "Business": ["ব্যবসা","অফিস","রেস্টুরেন্ট","বাড়ি","ভ্রমণ","fitness","fashion","business"],
+}
+_VTYPE_CAT = {"tutorial":"Education","news":"News","list":"Social","documentary":"Documentary",
+ "phone-review":"Tech/AI","advertising":"Promo","story":"Cartoon"}
+_EMOTION_CAT = {"উৎসাহী":"Promo","বন্ধুসুলভ":"Education","অবাক":"Social",
+ "সিরিয়াস":"News","হাসিখুশি CTA":"Social"}
+
+def choose_style(topic, kind="motion", vtype="tutorial", emotion="উৎসাহী"):
+    """বিষয়/type/emotion দেখে AI নিজে style বাছে; একই বিষয়ে একই ফল (deterministic)।"""
+    text = (topic or "").lower(); scores = {}
+    for cat, words in _STYLE_KEYWORDS.items():
+        scores[cat] = sum(3 for w in words if w in text)
+    if kind == "cartoon": scores["Cartoon"] = scores.get("Cartoon",0) + 6
+    scores[_VTYPE_CAT.get(vtype,"Tech/AI")] = scores.get(_VTYPE_CAT.get(vtype,"Tech/AI"),0) + 2
+    scores[_EMOTION_CAT.get(emotion,"Social")] = scores.get(_EMOTION_CAT.get(emotion,"Social"),0) + 1
+    best_cat = max(scores, key=lambda c: scores[c])
+    pool = [st for st in STYLES if st["category"] == best_cat]
+    # বিষয়ের hash দিয়ে category-র ভিতরে নির্দিষ্ট style (প্রতিটা ভিডিওতে আলাদা হতে পারে)
+    idx = sum(ord(c)*(i+7) for i,c in enumerate(text)) % len(pool)
+    chosen = pool[idx]
+    reason = f"AI বেছেছে: বিষয়/type({vtype})/emotion({emotion}) দেখে {best_cat} category"
+    return chosen, reason
+
 def create_project(topic, kind="motion", vtype="tutorial", size="9:16", style="neon-circuit",
                    emotion="উৎসাহী", seconds=30, source="manual"):
     script, scenes, used, attempts, fallback = generate(topic, kind, vtype, emotion, seconds)
-    st = STYLE_BY_ID.get(style, STYLES[0])
+    st, style_reason = choose_style(topic, kind, vtype, emotion)  # manual style নয়, AI বাছে
     proj = {
         "id": uuid.uuid4().hex[:10], "topic": topic, "kind": kind, "video_type": vtype,
-        "size": size if size in SIZES else "9:16", "style": st["id"], "emotion": emotion,
+        "size": size if size in SIZES else "9:16", "style": st["id"], "style_reason": style_reason, "emotion": emotion,
         "script": script, "scenes": scenes, "stage": "scene",
         "colors": {"bg": st["bg"], "bg2": st["bg2"], "text": st["text"], "accent": st["accent"]},
-        "voice": VOICES[0], "music": MUSICS[0], "music_volume": 30,
+        "voice": VOICES[0], "music": st.get("music_suggestion", MUSICS[0]), "music_volume": 30,
         "logo": {"text": "", "image": "", "corner": "top-right", "size": 64},
         "ai_used": used, "ai_attempts": attempts, "source": source,
         "created": now_str(), "updated": now_str(),
     }
+    if kind == "cartoon":
+        proj["cartoon"] = cartoon_plan(topic, scenes)
     with LOCK:
         STORE["projects"].insert(0, proj)
         if fallback:
@@ -219,13 +242,57 @@ def create_project(topic, kind="motion", vtype="tutorial", size="9:16", style="n
         save_store(STORE)
     return proj
 
+
+def cartoon_plan(topic, scenes):
+    """2.5D cartoon: দুই চরিত্রের সংলাপ, আলাদা voice, background, parallax, camera।"""
+    chars = [CHARACTERS[0], CHARACTERS[1]]
+    dialogue = []
+    for i, s in enumerate(scenes):
+        ch = chars[i % 2]
+        dialogue.append({"scene_id": s["id"], "character": ch["id"], "character_name": ch["name"],
+            "voice": ch["voice"], "line": s.get("voice_line") or s["title"],
+            "pose": ch["poses"][i % len(ch["poses"])], "mouth_states": MOUTH_STATES,
+            "camera": ["পুরো দৃশ্য", "কাছ থেকে মুখ", "দুজনের মাঝামাঝি"][i % 3]})
+        s["character"] = ch["id"]; s["speaker"] = ch["name"]
+    return {"characters": [c["id"] for c in chars], "background": "gram",
+            "daypart": "দিন", "parallax": {"far": 0.3, "mid": 0.6, "near": 1.0},
+            "dialogue": dialogue,
+            "story_arc": ["শুরু (সমস্যা)", "মাঝখান (কথোপকথন)", "শেষ (শিক্ষা/মজার মোড়)"]}
+
+def clone_status():
+    d = BASE / "data" / "voice-samples"; out = []
+    for i, slot in enumerate(CLONE_SLOTS):
+        f = next((x for x in d.glob(f"slot-{i}.*")), None) if d.exists() else None
+        out.append({"slot": i, "emotion": slot, "present": bool(f),
+                    "file": f.name if f else None,
+                    "note": "sample আছে" if f else "sample বাকি — ১০-১৫ সেকেন্ড শান্ত ঘরে রেকর্ড"})
+    return out
+
+def build_project_audio(proj):
+    """Voice (fallback guide) + music synth + auto-duck mix; sync planসহ।"""
+    outdir = BASE / "data" / "audio"; outdir.mkdir(parents=True, exist_ok=True)
+    total = sum(s["seconds"] for s in proj["scenes"])
+    profile = next((v for v in VOICE_PROFILES if v["name"] == proj["voice"]), VOICE_PROFILES[0])
+    voice_path, plan = audio_engine.synth_guide_voice(
+        proj["scenes"], outdir / f"{proj['id']}-voice.wav", pitch=profile["pitch"])
+    music_path = audio_engine.synth_music(proj["music"], total,
+        outdir / f"{proj['id']}-music.wav", volume=1.0)
+    mixed = audio_engine.mix_duck(voice_path, music_path,
+        outdir / f"{proj['id']}-mixed.wav", music_volume=proj["music_volume"]/100)
+    lips = audio_engine.lipsync_frames(voice_path)
+    return {"voice_file": str(voice_path), "music_file": str(music_path),
+            "mixed_file": str(mixed), "seconds": round(total,2), "sync_plan": plan,
+            "lipsync_frames": lips, "voice_route": profile["route"],
+            "honest_note": "key/sample ছাড়া guide-voice fallback; আসল বাংলা TTS/clone key বা sample এলে"}
+
 def remotion_export(proj):
     """remotion-template-এর scene JSON আকারে export (Phase 0 proof-এর একই কাঠামো)।"""
     scenes, subs, t = [], [], 0.0
     for s in proj["scenes"]:
         scenes.append({"type": s["type"], "kicker": s.get("kicker", ""), "title": s["title"],
                        "sub": s.get("sub", ""), "seconds": s["seconds"], "icon": s.get("icon", "bolt"),
-                       "highlight": []})
+                       "highlight": [], "character": s.get("character"),
+                       "speaker": s.get("speaker")})
         subs.append({"start": round(t, 3), "end": round(t + s["seconds"], 3),
                      "text": s.get("voice_line") or s["title"]})
         t += s["seconds"]
@@ -237,7 +304,54 @@ def remotion_export(proj):
             "accent": proj["colors"]["accent"], "bg": proj["colors"]["bg"],
             "music": proj["music"] != "কোনো music নয়", "music_name": proj["music"],
             "music_volume": proj["music_volume"], "voice_name": proj["voice"],
-            "logo": proj["logo"], "sfx": False, "scenes": scenes, "subtitles": subs}
+            "logo": proj["logo"], "sfx": False, "scenes": scenes, "subtitles": subs,
+            "bg2": proj["colors"].get("bg2"), "text_color": proj["colors"].get("text"),
+            "font": STYLE_BY_ID.get(proj["style"], {}).get("font", "Hind Siliguri"),
+            "anim": STYLE_BY_ID.get(proj["style"], {}).get("anim", "pop"),
+            "transition": STYLE_BY_ID.get(proj["style"], {}).get("transition", "fade"),
+            "cartoon": proj.get("cartoon")}
+
+
+# ---------- Render queue -> আসল MP4 (local Remotion) ----------
+REMOTION_DIR = Path(os.environ.get("REMOTION_DIR", BASE.parent / "remotion-template"))
+COMP_BY_SIZE = {"9:16": "Short", "16:9": "Long", "1:1": "Square", "4:5": "Portrait45"}
+
+def run_render_job(job_id):
+    """Queue job চালাও: audio build -> props -> Remotion render -> MP4 project-এ জোড়া।"""
+    with LOCK:
+        job = next((q for q in STORE["queue"] if q["id"] == job_id), None)
+        proj = next((x for x in STORE["projects"] if job and x["id"] == job["project_id"]), None)
+        if not job or not proj:
+            return
+        job["status"] = "render চলছে…"; save_store(STORE)
+    try:
+        audio = build_project_audio(proj)
+        props = remotion_export(proj)
+        # mixed audio (voice+ducked music) একটাই track হিসেবে render-এ যাবে
+        pub = REMOTION_DIR / "public"; pub.mkdir(parents=True, exist_ok=True)
+        audio_name = f"motion-{proj['id']}.wav"
+        shutil.copy(audio["mixed_file"], pub / audio_name)
+        props["voice"] = audio_name; props["music"] = False
+        props["lipsync"] = audio["lipsync_frames"]
+        rdir = BASE / "data" / "renders"; rdir.mkdir(parents=True, exist_ok=True)
+        props_file = rdir / f"{proj['id']}-props.json"
+        props_file.write_text(json.dumps(props, ensure_ascii=False), encoding="utf-8")
+        out_mp4 = rdir / f"{proj['id']}.mp4"
+        comp = COMP_BY_SIZE.get(proj["size"], "Short")
+        cmd = ["npx", "remotion", "render", "src/index.ts", comp, str(out_mp4),
+               f"--props={props_file}", "--concurrency=2"]
+        r = subprocess.run(cmd, cwd=REMOTION_DIR, capture_output=True, text=True, timeout=900)
+        if r.returncode != 0 or not out_mp4.exists():
+            raise RuntimeError((r.stderr or r.stdout)[-500:])
+        with LOCK:
+            proj["render"] = {"mp4": str(out_mp4), "size": proj["size"],
+                              "bytes": out_mp4.stat().st_size, "at": now_str(),
+                              "audio_note": audio["honest_note"]}
+            job["status"] = "তৈরি — MP4 download করা যাবে"; job["mp4"] = str(out_mp4)
+            save_store(STORE)
+    except Exception as e:
+        with LOCK:
+            job["status"] = f"render ব্যর্থ: {e} — আবার চেষ্টা করা যাবে"; save_store(STORE)
 
 # ---------- Trigger scheduler (Asia/Dhaka) ----------
 def scheduler():
@@ -301,13 +415,15 @@ class H(BaseHTTPRequestHandler):
             f = BASE / "static" / Path(path).name
             if f.exists():
                 ct = {".js": "text/javascript", ".css": "text/css", ".json": "application/json",
-                      ".svg": "image/svg+xml"}.get(f.suffix, "application/octet-stream")
+                      ".svg": "image/svg+xml", ".png": "image/png"}.get(f.suffix, "application/octet-stream")
                 return self._send(200, f.read_bytes(), ct + "; charset=utf-8")
             return self._send(404, {"error": "পাওয়া যায়নি"})
         if path == "/manifest.json":
             return self._send(200, {"name": APP_NAME, "short_name": APP_NAME, "start_url": "/",
                                     "display": "standalone", "background_color": "#0b1220",
-                                    "theme_color": "#0b1220", "icons": []})
+                                    "theme_color": "#0b1220", "icons": [
+                    {"src": "/static/icon-192.png", "sizes": "192x192", "type": "image/png"},
+                    {"src": "/static/icon-512.png", "sizes": "512x512", "type": "image/png"}]})
         if path == "/api/status":
             return self._send(200, {"app": APP_NAME, "time_dhaka": now_str(),
                 "providers": provider_status(STORE["settings"]["provider_order"]),
@@ -320,8 +436,33 @@ class H(BaseHTTPRequestHandler):
                 "voices": VOICES, "musics": MUSICS, "emotions": EMOTIONS,
                 "video_types": VIDEO_TYPES, "layouts": LAYOUTS, "icons": ICONS,
                 "providers": provider_status(STORE["settings"]["provider_order"]),
+                "voice_profiles": VOICE_PROFILES, "music_tracks": MUSIC_TRACKS,
+                "clone_slots": clone_status(), "characters": CHARACTERS,
+                "backgrounds": BACKGROUNDS, "mouth_states": MOUTH_STATES,
+                "custom_styles": STORE.get("custom_styles", []),
+                "favorites": STORE.get("favorites", []),
                 "projects": STORE["projects"], "triggers": STORE["triggers"],
                 "queue": STORE["queue"], "settings": STORE["settings"]})
+        m = re.match(r"^/api/characters/([\w-]+)\.svg$", path)
+        if m:
+            from urllib.parse import parse_qs, urlparse
+            q = parse_qs(urlparse(self.path).query)
+            ch = next((c for c in CHARACTERS if c["id"] == m.group(1)), CHARACTERS[0])
+            svg = character_svg(ch, q.get("mouth", ["বন্ধ"])[0], q.get("pose", ["সাধারণ"])[0],
+                                blink=q.get("blink", ["0"])[0] == "1",
+                                cloth=q.get("cloth", [None])[0])
+            return self._send(200, svg.encode(), "image/svg+xml; charset=utf-8")
+        m = re.match(r"^/api/projects/([\w-]+)/mp4$", path)
+        if m:
+            p = next((x for x in STORE["projects"] if x["id"] == m.group(1)), None)
+            f = Path(p["render"]["mp4"]) if p and p.get("render") else None
+            if not f or not f.exists():
+                return self._send(404, {"error": "MP4 এখনো তৈরি হয়নি"})
+            return self._send(200, f.read_bytes(), "video/mp4", extra={
+                "Content-Disposition": f'attachment; filename="motion-{p["id"]}.mp4"'})
+        if path == "/api/store/export":
+            return self._send(200, STORE, extra={
+                "Content-Disposition": 'attachment; filename="motion-studio-store.json"'})
         m = re.match(r"^/api/projects/([\w-]+)/export$", path)
         if m:
             p = next((x for x in STORE["projects"] if x["id"] == m.group(1)), None)
@@ -360,6 +501,9 @@ class H(BaseHTTPRequestHandler):
                        "created": now_str()}
                 with LOCK:
                     STORE["queue"].insert(0, job); save_store(STORE)
+                if b.get("run"):
+                    threading.Thread(target=run_render_job, args=(job["id"],), daemon=True).start()
+                    job = {**job, "status": "render চলছে…"}
                 return self._send(201, job)
             # ai-retry: আবার AI চেষ্টা; সফল হলে scene বদল, না হলে আগের draft-ই থাকবে
             script, scenes, used, attempts, fallback = generate(
@@ -369,6 +513,60 @@ class H(BaseHTTPRequestHandler):
                     p["script"], p["scenes"], p["ai_used"] = script, scenes, used
                     p["ai_attempts"] = attempts; p["updated"] = now_str(); save_store(STORE)
             return self._send(200, {"ai_used": used, "fallback": fallback, "project": p})
+        if path == "/api/styles/custom":
+            name = str(b.get("name", "")).strip()[:60]
+            if not name:
+                return self._send(400, {"error": "style-এর নাম দিন"})
+            st = {"id": "custom-" + uuid.uuid4().hex[:8], "name": name, "category": "আমার style",
+                  "bg": b.get("bg", "#111111"), "bg2": b.get("bg2", "#222222"),
+                  "text": b.get("text", "#ffffff"), "accent": b.get("accent", "#ffd400"),
+                  "font": b.get("font", "Hind Siliguri"), "anim": b.get("anim", "pop"),
+                  "transition": "fade", "music_suggestion": "Energetic Promo"}
+            with LOCK:
+                STORE.setdefault("custom_styles", []).append(st); save_store(STORE)
+            return self._send(201, st)
+        if path == "/api/styles/favorite":
+            sid = str(b.get("style_id", ""))
+            with LOCK:
+                fav = STORE.setdefault("favorites", [])
+                if sid in fav: fav.remove(sid)
+                elif sid: fav.append(sid)
+                save_store(STORE)
+            return self._send(200, {"favorites": STORE["favorites"]})
+        m = re.match(r"^/api/clone-samples/(\d)$", path)
+        if m:
+            idx = int(m.group(1))
+            if idx >= len(CLONE_SLOTS) or not b.get("data_base64"):
+                return self._send(400, {"error": "sample file লাগবে"})
+            ext = "mp3" if "mp3" in str(b.get("filename", "")) else "wav"
+            d = BASE / "data" / "voice-samples"; d.mkdir(parents=True, exist_ok=True)
+            (d / f"slot-{idx}.{ext}").write_bytes(base64.b64decode(b["data_base64"]))
+            return self._send(201, {"clone_slots": clone_status()})
+        m = re.match(r"^/api/projects/([\w-]+)/audio$", path)
+        if m:
+            p = next((x for x in STORE["projects"] if x["id"] == m.group(1)), None)
+            if not p:
+                return self._send(404, {"error": "project নেই"})
+            audio = build_project_audio(p)
+            with LOCK:
+                p["audio"] = {k: audio[k] for k in ("seconds", "sync_plan", "voice_route", "honest_note")}
+                save_store(STORE)
+            return self._send(200, audio)
+        if path == "/api/store/backup":
+            d = BASE / "data" / "backups"; d.mkdir(parents=True, exist_ok=True)
+            f = d / f"store-{datetime.now(TZ).strftime('%Y%m%d-%H%M%S')}.json"
+            with LOCK:
+                f.write_text(json.dumps(STORE, ensure_ascii=False, indent=1), encoding="utf-8")
+            return self._send(201, {"backup": str(f), "projects": len(STORE["projects"]),
+                                    "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"])})
+        if path == "/api/store/import":
+            if not isinstance(b.get("projects"), list):
+                return self._send(400, {"error": "ঠিক store JSON লাগবে"})
+            with LOCK:
+                for k in ("projects", "triggers", "queue", "custom_styles", "favorites", "settings"):
+                    if k in b: STORE[k] = b[k]
+                save_store(STORE)
+            return self._send(200, {"projects": len(STORE["projects"])})
         if path == "/api/triggers":
             t = str(b.get("time", "")).strip()
             if not re.match(r"^\d{2}:\d{2}$", t):
@@ -409,7 +607,7 @@ class H(BaseHTTPRequestHandler):
             if not p:
                 return self._send(404, {"error": "project নেই"})
             for k in ("topic", "kind", "video_type", "size", "style", "emotion", "script",
-                      "scenes", "stage", "colors", "voice", "music", "music_volume", "logo"):
+                      "scenes", "stage", "colors", "voice", "music", "music_volume", "logo", "cartoon"):
                 if k in b:
                     p[k] = b[k]
             p["updated"] = now_str(); save_store(STORE)

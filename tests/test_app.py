@@ -34,7 +34,7 @@ def main():
             except Exception:
                 time.sleep(0.2)
         code, st = call("/api/status")
-        check("status endpoint", code == 200 and st["styles"] == 12, f"styles={st['styles']}")
+        check("status endpoint", code == 200 and st["styles"] == 72, f"styles={st['styles']}")
         check("সব provider key নেই বলে সৎ report",
               all(not p["key_set"] for p in st["providers"]),
               ",".join(p["id"] for p in st["providers"]))
@@ -42,7 +42,7 @@ def main():
               ["gemini", "groq", "openrouter", "zai", "cloudflare"])
 
         _, boot = call("/api/bootstrap")
-        check("bootstrap: ১২ style, ৪ size", len(boot["styles"]) == 12 and len(boot["sizes"]) == 4)
+        check("bootstrap: ৭২ style, ৪ size", len(boot["styles"]) == 72 and len(boot["sizes"]) == 4)
         check("প্রতি style-এ রঙ আছে", all(s["bg"] and s["accent"] for s in boot["styles"]))
 
         # বিষয় দিলে scene তৈরি (key ছাড়া template fallback, কাজ থামবে না)

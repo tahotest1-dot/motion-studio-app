@@ -41,8 +41,8 @@ async function load(){
   fillSelect($("vtype"),D.video_types); fillSelect($("trVtype"),D.video_types);
   fillSelect($("size"),D.sizes,"9:16"); fillSelect($("emotion"),D.emotions);
   fillSelect($("trEmotion"),D.emotions);
-  selStyle = D.styles[0].id;
-  renderStyles(); renderProjects(); renderTriggers(); renderQueue(); renderProviders();
+  selStyle = "auto";
+  renderStyles(); renderProjects(); renderTriggers(); renderQueue(); renderProviders(); renderVoice();
   applySectionOrder();
   if(D.projects.length) openProject(D.projects[0], false);
 }
@@ -59,13 +59,11 @@ function renderStyles(){
     const d=document.createElement("div");
     d.className="style-card"+(s.id===selStyle?" sel":""); d.dataset.key=s.id;
     d.style.background=`linear-gradient(150deg,${s.bg},${s.bg2})`; d.style.color=s.text;
-    d.innerHTML=`<b>${esc(s.name)}</b><span>${esc(s.category)}</span><br><i class="dot" style="background:${s.accent}"></i>`;
-    d.onclick=()=>{selStyle=s.id;renderStyles();};
+    d.innerHTML=`<b>${esc(s.name)}</b><span>${esc(s.category)} · ${esc(s.anim)}</span><br><i class="dot" style="background:${s.accent}"></i> <small>${esc(s.preview_text||"")}</small>`;
     g.appendChild(d);
   });
-  makeDraggable(g,".style-card",order=>saveSettings({style_order:order}));
-  const opts=D.styles.map(s=>`<option value="${s.id}">${esc(s.name)}</option>`).join("");
-  $("edStyle").innerHTML=opts; $("trStyle").innerHTML=opts;
+  
+
 }
 function renderProjects(){
   const el=$("projectList");
@@ -130,7 +128,7 @@ $("createBtn").onclick = async ()=>{
   const iv=setInterval(()=>{i=Math.min(i+1,steps.length-1);$("progress").textContent=steps[i];},900);
   try{
     const p=await api("/api/projects","POST",{topic,kind:$("kind").value,video_type:$("vtype").value,
-      size:$("size").value,style:selStyle,emotion:$("emotion").value,seconds:+$("seconds").value});
+      size:$("size").value,style:"auto",emotion:$("emotion").value,seconds:+$("seconds").value});
     clearInterval(iv);
     $("progress").textContent = p.ai_used==="template-fallback"
       ? "AI key/limit না থাকায় template দিয়ে draft হয়েছে, queue-তে retry রাখা আছে। কাজ থামেনি।"
@@ -161,10 +159,10 @@ function openProject(p, scroll){
   renderEditor();
   if(scroll) document.querySelector('[data-section="editor"]').scrollIntoView({behavior:"smooth"});
 }
-function styleOf(id){ return D.styles.find(s=>s.id===id)||D.styles[0]; }
+function styleOf(id){ return [...D.styles,...(D.custom_styles||[])].find(s=>s.id===id)||D.styles[0]; }
 function renderEditor(){
   if(!cur) return;
-  $("edStyle").value=cur.style; $("edSize").value=cur.size;
+  $("edStyleName").value=styleOf(cur.style).name+" ("+(cur.style_reason||"AI বেছেছে")+")"; $("edSize").value=cur.size;
   $("cBg").value=cur.colors.bg; $("cText").value=cur.colors.text; $("cAccent").value=cur.colors.accent;
   $("edVoice").value=cur.voice; $("edMusic").value=cur.music; $("edMusicVol").value=cur.music_volume;
   $("logoText").value=cur.logo.text||""; $("logoCorner").value=cur.logo.corner||"top-right";
@@ -188,7 +186,7 @@ function renderEditor(){
 function renderPreview(s){
   const pv=$("preview"), st=styleOf(cur.style);
   pv.style.background=`linear-gradient(160deg,${cur.colors.bg},${cur.colors.bg2||cur.colors.bg})`;
-  pv.style.color=cur.colors.text;
+  pv.style.color=cur.colors.text; pv.style.fontFamily=`'${st.font||"Hind Siliguri"}',sans-serif`;
   pv.style.aspectRatio=cur.size.replace(":","/");
   pv.style.width = cur.size==="16:9" ? "min(460px,92vw)" : "min(320px,90vw)";
   const anim="anim-"+(st.anim||"pop");
@@ -199,6 +197,9 @@ function renderPreview(s){
   $("pvIcon").textContent = s.layout==="text" ? "" : (ICON_GLYPH[s.icon]||"✦");
   $("pvTitle").textContent=s.title; $("pvSub").textContent=s.sub||"";
   $("pvCaption").textContent=s.voice_line||s.title;
+  const pc=$("pvChar");
+  if(s.character){ pc.innerHTML=`<img alt="চরিত্র" src="/api/characters/${s.character}.svg?mouth=${encodeURIComponent("অল্প খোলা")}">`;
+    pc.style.display="block"; } else pc.style.display="none";
   const lg=$("pvLogo");
   lg.innerHTML = cur.logo.image ? `<img src="${cur.logo.image}" alt="logo">` : esc(cur.logo.text||"");
   lg.style.display = (cur.logo.image||cur.logo.text) ? "block":"none";
@@ -218,8 +219,6 @@ $("undoBtn").onclick=()=>{ if(!undoStack.length)return toast("Undo করার 
 $("redoBtn").onclick=()=>{ if(!redoStack.length)return toast("Redo করার কিছু নেই");
   undoStack.push(JSON.stringify(cur)); cur=JSON.parse(redoStack.pop()); renderEditor(); save(); };
 
-$("edStyle").onchange=e=>{ const s=styleOf(e.target.value); snapshot();
-  cur.style=s.id; cur.colors={bg:s.bg,bg2:s.bg2,text:s.text,accent:s.accent}; renderEditor(); save(); };
 $("edSize").onchange=e=>{snapshot();cur.size=e.target.value;renderEditor();save();};
 [["cBg","bg"],["cText","text"],["cAccent","accent"]].forEach(([id,k])=>{
   $(id).oninput=e=>{cur.colors[k]=e.target.value;renderPreview(cur.scenes[sceneIdx]);save();};});
@@ -255,14 +254,36 @@ $("scDown").onclick=()=>{ if(sceneIdx>=cur.scenes.length-1)return; snapshot();
   sceneIdx++; renderEditor(); save();};
 $("exportBtn").onclick=()=>{ if(cur) location.href=`/api/projects/${cur.id}/export`; };
 $("renderBtn").onclick=async()=>{ if(!cur)return;
-  await api(`/api/projects/${cur.id}/queue-render`,"POST",{});
-  toast("Render queue-তে গেছে"); load(); };
+  await api(`/api/projects/${cur.id}/queue-render`,"POST",{run:true});
+  toast("Render চলছে… Queue-তে অগ্রগতি দেখুন"); load(); };
+$("audioBtn").onclick=async()=>{ if(!cur)return; toast("Voice+music বানাচ্ছি…");
+  const a=await api(`/api/projects/${cur.id}/audio`,"POST",{});
+  toast(`Voice+music তৈরি (${a.seconds} সেকেন্ড, auto-duckসহ)`); };
+$("mp4Btn").onclick=()=>{ if(cur) location.href=`/api/projects/${cur.id}/mp4`; };
+
+/* ---------- voice/music/cartoon ---------- */
+function renderVoice(){
+  $("voiceInfo").innerHTML=(D.voice_profiles||[]).map(v=>
+    `<div>🎙 <b>${esc(v.name)}</b> <span class="muted">${esc(v.route)}${v.note?" · "+esc(v.note):""}</span></div>`).join("");
+  $("cloneList").innerHTML=(D.clone_slots||[]).map(c=>
+    `<div class="queue-item"><span>${c.present?"✅":"⬜"} ${esc(c.emotion)}<br><span class="muted">${esc(c.note)}</span></span>
+     <label class="file-btn">Sample দিন<input type="file" accept="audio/*" hidden data-slot="${c.slot}"></label></div>`).join("");
+  $("cloneList").querySelectorAll("input[type=file]").forEach(inp=>{
+    inp.onchange=()=>{ const f=inp.files[0]; if(!f)return; const r=new FileReader();
+      r.onload=async()=>{ await api(`/api/clone-samples/${inp.dataset.slot}`,"POST",
+        {filename:f.name,data_base64:String(r.result).split(",")[1]}); toast("Sample save হয়েছে"); load(); };
+      r.readAsDataURL(f); };});
+  $("musicList").innerHTML=(D.music_tracks||[]).filter(m=>m.id!=="none").map(m=>
+    `<div class="queue-item"><span>🎵 <b>${esc(m.name)}</b> <span class="muted">${esc(m.mood)} · ${m.bpm} BPM · ${esc(m.license)}</span></span></div>`).join("");
+  $("charList").innerHTML=(D.characters||[]).map(c=>
+    `<figure><img alt="${esc(c.name)}" src="/api/characters/${c.id}.svg"><figcaption>${esc(c.name)}</figcaption></figure>`).join("");
+}
 
 /* ---------- triggers ---------- */
 $("addTriggerBtn").onclick=async()=>{
   try{
     await api("/api/triggers","POST",{time:$("trTime").value,topic:$("trTopic").value,
-      kind:$("trKind").value,video_type:$("trVtype").value,style:$("trStyle").value,
+      kind:$("trKind").value,video_type:$("trVtype").value,style:"auto",
       emotion:$("trEmotion").value,count:+$("trCount").value});
     toast("Time যোগ হয়েছে"); load();
   }catch(e){ toast(e.message); }
