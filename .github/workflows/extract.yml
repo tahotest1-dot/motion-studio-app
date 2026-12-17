@@ -1,0 +1,31 @@
+name: Extract v6 zip
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract v6
+        run: |
+          set -e
+          mkdir -p /tmp/extract
+          unzip -o motion-studio-app-v6.zip -d /tmp/extract
+          SRC=/tmp/extract
+          if [ ! -f "$SRC/server.py" ]; then
+            FOUND=$(find /tmp/extract -name server.py -printf '%d %h\n' | sort -n | head -1 | cut -d' ' -f2-)
+            if [ -n "$FOUND" ]; then SRC="$FOUND"; fi
+          fi
+          test -f "$SRC/server.py"
+          test -f "$SRC/studio_data.py"
+          find . -mindepth 1 -maxdepth 1 ! -name .git ! -name motion-studio-app-v6.zip ! -name .github -exec rm -rf {} +
+          cp -a "$SRC"/. ./
+          rm -f motion-studio-app-v6.zip
+          rm -f .github/workflows/extract.yml
+          rmdir .github/workflows .github 2>/dev/null || true
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Update to motion-studio-app v6" || echo "no changes"
+          git push
