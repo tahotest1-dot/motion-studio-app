@@ -37,22 +37,38 @@ async function load(){
   D = await api("/api/bootstrap");
   $("appName").textContent = D.app;
   const ready = D.providers.filter(p=>p.key_set).map(p=>p.name);
-  $("aiBadge").textContent = ready.length ? "AI চালু: "+ready.join(", ") : "AI key নেই — template draft চলবে";
+  $("aiBadge").textContent = ready.length ? "🟢 "+ready.length+" AI" : "🟡 template";
   fillSelect($("vtype"),D.video_types); fillSelect($("trVtype"),D.video_types);
   fillSelect($("size"),D.sizes,"9:16"); fillSelect($("emotion"),D.emotions);
   fillSelect($("trEmotion"),D.emotions);
   selStyle = "auto";
-  renderStyles(); renderProjects(); renderTriggers(); renderQueue(); renderProviders(); renderVoice();
-  applySectionOrder();
+  renderStyles(); renderProjects(); renderTriggers(); renderQueue(); renderProviders(); renderVoice(); renderPublish();
   if(D.projects.length) openProject(D.projects[0], false);
 }
-function applySectionOrder(){
-  const main=$("sections");
-  D.settings.section_order.forEach(k=>{
-    const s=main.querySelector(`[data-section="${k}"]`); if(s) main.appendChild(s);});
-  makeDraggable(main,"section.card",order=>saveSettings({section_order:order}));
-  main.querySelectorAll("section.card").forEach(s=>s.dataset.key=s.dataset.section);
+function showTab(name){
+  document.querySelectorAll(".tabpage").forEach(pg=>pg.hidden = pg.dataset.page!==name);
+  document.querySelectorAll("#tabs button").forEach(b=>b.classList.toggle("sel", b.dataset.tab===name));
+  window.scrollTo({top:0, behavior:"smooth"});
 }
+document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>showTab(b.dataset.tab));
+function renderPublish(){
+  const el=$("publishList"); if(!el) return;
+  const q=D.publish_queue||[];
+  el.innerHTML = q.length ? "" : '<p class="muted">Queue খালি।</p>';
+  q.forEach(x=>{
+    const d=document.createElement("div"); d.className="queue-item";
+    d.innerHTML=`<span><b>${esc(x.publish_at)}</b> ${esc(x.topic)}<br><span class="muted">${esc(x.status)}${x.note?" · "+esc(x.note):""}</span></span>
+      <button data-a="del" class="danger">বাদ</button>`;
+    d.querySelector('[data-a=del]').onclick=async()=>{await api(`/api/publish_queue/${x.id}`,"DELETE");load();};
+    el.appendChild(d);
+  });
+}
+$("approveBatchBtn").onclick=async()=>{
+  const times=[$("pubTime1").value,$("pubTime2").value].filter(Boolean);
+  const out=await api("/api/publish/approve-batch","POST",{times,platform:"both"});
+  toast(out.approved.length?`✅ ${out.approved.length}টা approve হয়ে queue-তে`:"সব আগেই queue-তে আছে");
+  speak(out.note, false); load();
+};
 function renderStyles(){
   const g=$("styleGrid"); g.innerHTML="";
   D.styles.forEach(s=>{
@@ -134,7 +150,7 @@ $("createBtn").onclick = async ()=>{
       ? "AI key/limit না থাকায় template দিয়ে draft হয়েছে, queue-তে retry রাখা আছে। কাজ থামেনি।"
       : `হয়ে গেছে — ${p.ai_used} AI দিয়ে script+scene তৈরি।`;
     await load(); openProject(p,true);
-    document.querySelector('[data-section="editor"]').scrollIntoView({behavior:"smooth"});
+    showTab("video");
   }catch(e){ clearInterval(iv); $("progress").textContent="সমস্যা: "+e.message; }
 };
 
@@ -157,7 +173,7 @@ function openProject(p, scroll){
   fillSelect($("scLayout"),D.layouts); fillSelect($("scIcon"),D.icons);
   fillSelect($("scEmotion"),D.emotions);
   renderEditor();
-  if(scroll) document.querySelector('[data-section="editor"]').scrollIntoView({behavior:"smooth"});
+  if(scroll) showTab("video");
 }
 function styleOf(id){ return [...D.styles,...(D.custom_styles||[])].find(s=>s.id===id)||D.styles[0]; }
 function renderEditor(){
@@ -301,18 +317,49 @@ function bubble(text, who){
 let voicesReady=[];
 function loadVoices(){ if("speechSynthesis" in window) voicesReady=speechSynthesis.getVoices()||[]; }
 if("speechSynthesis" in window){ loadVoices(); speechSynthesis.onvoiceschanged=loadVoices; }
-function speak(text, thenListen){
-  // মুখে উত্তর default ON; বাংলা voice না থাকলে যেকোনো voice-এ বলবে
-  if(!$("speakToggle").checked || !("speechSynthesis" in window)){
-    if(thenListen) maybeListenAgain(); return; }
+window.__nativeSpeakThenListen=false;
+window.__nativeVoiceSpoken=()=>{ if(window.__nativeSpeakThenListen){
+  window.__nativeSpeakThenListen=false;
+  if(window.maybeListenAgain) window.maybeListenAgain(); } };
+let voiceVol=+(localStorage.getItem("voiceVol")||100)/100;
+let voiceRate=+(localStorage.getItem("voiceRate")||100)/100;
+function speakFallback(text, thenListen){
+  if(window.AndroidVoice){
+    window.__nativeSpeakThenListen=!!thenListen;
+    try{
+      if(window.AndroidVoice.speakWithSettings)
+        window.AndroidVoice.speakWithSettings(String(text), voiceVol, voiceRate, 1.05);
+      else window.AndroidVoice.speak(String(text));
+      return;
+    }catch(e){ window.__nativeSpeakThenListen=false; }
+  }
+  if(!("speechSynthesis" in window)){ if(thenListen) maybeListenAgain(); return; }
   try{ speechSynthesis.cancel();
-    const u=new SpeechSynthesisUtterance(text); u.lang="bn-BD"; u.rate=0.95;
-    const v=voicesReady.find(v=>v.lang&&v.lang.toLowerCase().startsWith("bn"))
-          || voicesReady[0];
+    const u=new SpeechSynthesisUtterance(text); u.lang="bn-BD";
+    u.volume=Math.min(1,voiceVol); u.rate=voiceRate; u.pitch=1.05;
+    const v=voicesReady.find(v=>v.lang&&v.lang.toLowerCase().startsWith("bn"))||voicesReady[0];
     if(v) u.voice=v;
     u.onend=()=>{ if(thenListen) maybeListenAgain(); };
     u.onerror=()=>{ if(thenListen) maybeListenAgain(); };
     speechSynthesis.speak(u); }catch(e){ if(thenListen) maybeListenAgain(); }
+}
+let speakAudio=null;
+async function speak(text, thenListen){
+  if(!$("speakToggle").checked){ if(thenListen) maybeListenAgain(); return; }
+  // ১) server voice (Gemini TTS -> Google free), জোরে normalize করা
+  try{
+    const r=await fetch("/api/tts",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({text:String(text).slice(0,900)})});
+    if(!r.ok) throw new Error("tts "+r.status);
+    const blob=await r.blob();
+    if(speakAudio){ speakAudio.pause(); }
+    speakAudio=new Audio(URL.createObjectURL(blob));
+    speakAudio.volume=Math.min(1,voiceVol); speakAudio.playbackRate=voiceRate;
+    speakAudio.onended=()=>{ if(thenListen) maybeListenAgain(); };
+    speakAudio.onerror=()=>speakFallback(text, thenListen);
+    await speakAudio.play();
+    return;
+  }catch(e){ speakFallback(text, thenListen); }
 }
 async function askAssistant(text, confirmed=false){
   if(!confirmed) bubble(text,"me");
@@ -327,7 +374,17 @@ async function askAssistant(text, confirmed=false){
       no.onclick=()=>{row.remove(); bubble("ঠিক আছে, কিছু করিনি।","bot");};
       row.append(yes,no); b.appendChild(row);
     }
-    load();  // proof: schedule/project/queue সঙ্গে সঙ্গে update
+    const dta=out.data||{};
+    if(dta.client_action==="volume_up"){ voiceVol=Math.min(1,voiceVol+0.25);
+      localStorage.setItem("voiceVol",voiceVol*100); $("voiceVolume").value=voiceVol*100; }
+    if(dta.client_action==="volume_down"){ voiceVol=Math.max(0.3,voiceVol-0.25);
+      localStorage.setItem("voiceVol",voiceVol*100); $("voiceVolume").value=voiceVol*100; }
+    if(dta.client_action==="speak_off") $("speakToggle").checked=false;
+    if(dta.client_action==="speak_on") $("speakToggle").checked=true;
+    await load();
+    if(dta.tab) showTab(dta.tab);
+    if(dta.project_id){ const pr=(D.projects||[]).find(x=>x.id===dta.project_id);
+      if(pr){ showTab("video"); openProject(pr,false); } }
   }catch(e){ bubble("সমস্যা: "+e.message,"bot"); }
 }
 $("chatSend").onclick=()=>{ const v=$("chatInput").value.trim(); if(!v)return;
@@ -342,8 +399,33 @@ document.querySelectorAll("[data-q]").forEach(b=>b.onclick=()=>askAssistant(b.da
   chrome.href=/Android/i.test(navigator.userAgent)
     ? `intent://${location.host}/#Intent;scheme=https;package=com.android.chrome;end`
     : location.href;
+  $("voiceVolume").value=voiceVol*100; $("voiceRate").value=voiceRate*100;
+  $("voiceVolume").oninput=e=>{voiceVol=e.target.value/100;localStorage.setItem("voiceVol",e.target.value);};
+  $("voiceRate").oninput=e=>{voiceRate=e.target.value/100;localStorage.setItem("voiceRate",e.target.value);};
   $("voiceTestBtn").onclick=()=>{ $("speakToggle").checked=true;
-    speak("হ্যালো! আমি তোমার assistant। মুখে বললেই আমি কাজ করবো।", false); };
+    speak("হ্যালো! আমি তোমার assistant। এখন জোরে আর স্পষ্ট শুনতে পাচ্ছো তো? মুখে বললেই আমি কাজ করবো।", false); };
+  if(window.AndroidVoice){
+    // Android app-এর ভিতরে: native SpeechRecognizer/TTS-ই primary,
+    // Web Speech fallback এখানে লাগবে না, Chrome-এ যাওয়ার দরকার নেই।
+    window.__nativeVoiceInjected=true;  // APK injection আর double-wire করবে না
+    chrome.style.display="none";
+    let nvListening=false;
+    const setNv=on=>{ nvListening=on; $("micBtn").classList.toggle("listening",on);
+      $("micBtn").textContent=on?"🔴 শুনছি… বলো":"🎙 মুখে বলো — এখানে চাপ দাও"; };
+    const startNative=()=>{ try{ window.AndroidVoice.startListening(); }
+      catch(e){ status("⚠️ Mic শুরু হয়নি — আবার 🎙 চাপো, বা লিখে বলো।"); } };
+    window.__nativeVoiceStatus=(msg,state)=>{ if(msg)status(msg); setNv(state==="listening"); };
+    window.__nativeVoicePartial=t=>{ if(t)status("শুনছি: "+t); };
+    window.__nativeVoiceResult=t=>{ setNv(false); t=(t||"").trim();
+      if(!t){ status("কিছু শুনতে পাইনি — আবার 🎙 চাপো আর বাংলায় বলো।"); return; }
+      status("শুনেছি: "+t); askAssistant(t); };
+    window.maybeListenAgain=()=>{ if($("convToggle").checked) setTimeout(startNative,400); };
+    $("micBtn").onclick=()=>{ if(nvListening){
+        try{ window.AndroidVoice.stopListening(); }catch(e){} }
+      else startNative(); };
+    status("🎙 বোতামে চাপ দিয়ে বাংলায় বলো — app-এর ভিতরেই শুনবো আর মুখে উত্তর দেবো।");
+    return;
+  }
   if(!SR){
     status("⚠️ এই app-এর ভিতরে mic চলছে না (WebView বাধা)। নিচের “Chrome-এ খোলো” চাপো, সেখানে Allow দিলেই কথা বলা যাবে। লিখেও বলা যাবে।");
     $("micBtn").onclick=()=>status("⚠️ Mic এখানে আটকাচ্ছে — “Chrome-এ খোলো” চাপো, তারপর mic permission Allow দাও।");
@@ -387,4 +469,4 @@ document.querySelectorAll("[data-q]").forEach(b=>b.onclick=()=>askAssistant(b.da
     startListen();
   };
 })();
-bubble("আসসালামু আলাইকুম! আমি তোমার assistant। বলো কী করতে হবে — trigger সেট, ভিডিও বানানো, schedule দেখা, সব আমি করবো।","bot");
+bubble("আসসালামু আলাইকুম! 🎙 চাপ দিয়ে মুখে বলো, আমি কাজ করবো।","bot");

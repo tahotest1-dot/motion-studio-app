@@ -86,3 +86,45 @@ button.mic-big.listening{background:#c62828;color:#fff}
 @keyframes zoomout{from{transform:scale(1.15)}to{transform:scale(1)}}
 @keyframes panl{from{transform:translateX(30px)}to{transform:none}}
 @keyframes panr{from{transform:translateX(-30px)}to{transform:none}}
+#tabs{display:flex;gap:8px;padding:10px 14px 0;max-width:1180px;margin:0 auto}
+#tabs button{flex:1;font-size:17px;font-weight:700;padding:14px 6px}
+#tabs button.sel{background:#ffb300;color:#201400;border:none}
+header h1{font-size:22px}
+.chat-log{max-height:46vh}
+details summary{cursor:pointer;color:#a9bde0;padding:10px 0;font-size:16px}
+
+/* ===== v8 modern clean design ===== */
+:root{--bg:#070d1a;--card:#101b31;--card2:#0b1528;--line:#22365e;--text:#f2f6ff;
+ --muted:#9db1d6;--accent:#ffb300;--accent2:#00d4a6;--danger:#ff5a6e;--radius:20px}
+body{background:radial-gradient(900px 500px at 85% -10%,#14305e 0,transparent 60%),
+ radial-gradient(700px 420px at -10% 10%,#0b3b2e 0,transparent 55%),var(--bg);color:var(--text)}
+header{background:rgba(10,18,36,.82);backdrop-filter:blur(14px);border-bottom:1px solid var(--line);padding:12px 16px}
+.logo-mark{background:linear-gradient(135deg,var(--accent),#ff7a00);box-shadow:0 8px 24px #ffb30055;border-radius:16px}
+.badge{background:#0d2b21;color:#5ff2b6;border:1px solid #14532d}
+#tabs{position:sticky;top:72px;z-index:4;background:rgba(7,13,26,.85);backdrop-filter:blur(12px);
+ border-radius:18px;padding:8px;margin-top:10px}
+#tabs button{background:transparent;border:none;color:var(--muted);border-radius:14px;transition:.2s}
+#tabs button.sel{background:linear-gradient(135deg,var(--accent),#ff8a00);color:#201400;
+ box-shadow:0 8px 22px #ffb30044}
+.card{background:linear-gradient(180deg,var(--card),var(--card2));border:1px solid var(--line);
+ border-radius:var(--radius);box-shadow:0 14px 36px #00000055}
+.card.assistant{border-color:#ffb30088;box-shadow:0 18px 44px #ffb30022}
+button{border-radius:14px;transition:.15s}button:active{transform:scale(.98)}
+button.primary{background:linear-gradient(135deg,var(--accent),#ff8a00);box-shadow:0 10px 26px #ffb30044}
+button.mic-big{background:linear-gradient(135deg,#ffc400,#ff7a00);font-size:26px;padding:26px;
+ border-radius:22px;box-shadow:0 16px 38px #ff8a0055}
+button.mic-big.listening{background:linear-gradient(135deg,#ff3b57,#c62828);color:#fff;
+ animation:pulse 1.1s infinite}
+@keyframes pulse{0%,100%{box-shadow:0 0 0 0 #ff3b5766}50%{box-shadow:0 0 0 16px #ff3b5700}}
+.chat-log{gap:10px;padding:4px}
+.bubble{border-radius:20px;padding:12px 16px;font-size:18px}
+.bubble.me{background:linear-gradient(135deg,var(--accent),#ff8a00);border-bottom-right-radius:6px}
+.bubble.bot{background:#0d1a33;border:1px solid var(--line);border-bottom-left-radius:6px}
+.chat-row input{border-radius:16px;font-size:18px;padding:16px}
+.quick button{background:#132341;border:1px solid var(--line);font-size:16px}
+input,select,textarea{border-radius:14px;background:#0a1529;border-color:var(--line)}
+input:focus,select:focus,textarea:focus{outline:2px solid var(--accent);border-color:transparent}
+.project,.trigger,.queue-item,.provider,.scene-card{border-radius:16px;background:#0a1529}
+.voice-status{text-align:center;font-size:16px}
+@media(max-width:640px){#tabs button{font-size:14px;padding:12px 2px}
+ .bubble{max-width:94%}button.mic-big{font-size:23px;padding:24px 12px}}

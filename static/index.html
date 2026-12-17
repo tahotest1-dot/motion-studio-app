@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>মোশন কারিগর — বাংলা ভিডিও স্টুডিও</title>
+<title>মোশন কারিগর</title>
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" href="/static/icon-192.png">
 <link rel="stylesheet" href="/static/style.css">
@@ -11,62 +11,37 @@
 <body>
 <header>
   <div class="logo-mark">▶</div>
-  <div>
-    <h1 id="appName">মোশন কারিগর</h1>
-    <p>বিষয় লিখলেই বাংলা ভিডিও — copy-paste ছাড়া, সম্পূর্ণ ফ্রি</p>
-  </div>
-  <div id="aiBadge" class="badge">AI যাচাই হচ্ছে…</div>
+  <h1 id="appName">মোশন কারিগর</h1>
+  <div id="aiBadge" class="badge">…</div>
 </header>
 <div id="toast"></div>
+<nav id="tabs">
+  <button data-tab="home" class="sel">🏠 Assistant</button>
+  <button data-tab="video">🎬 ভিডিও</button>
+  <button data-tab="schedule">⏰ Schedule</button>
+  <button data-tab="settings">⚙️ Settings</button>
+</nav>
 <main id="sections">
-
+<div class="tabpage" data-page="home">
 <section class="card assistant" data-section="assistant">
-  <h2>🤖 Assistant — বললেই কাজ হবে</h2>
-  <p class="muted">মুখে বলো বা লেখো। যেমন: “সকাল ৯টা আর রাত ৯টায় টিকার সেট করো” · “ফ্রি AI নিয়ে ভিডিও বানাও” · “schedule দেখাও”</p>
   <div id="chatLog" class="chat-log" aria-live="polite"></div>
-  <div class="row btns quick">
-    <button data-q="আজকের auto বিষয়ে ভিডিও বানাও">🎬 ভিডিও বানাও</button>
-    <button data-q="সকাল ৯টা দুপুর ১টা বিকেল ৫টা রাত ৯টায় trigger সেট করো">⏰ প্রতিদিন ৪ time সেট</button>
-    <button data-q="schedule দেখাও">📋 Schedule দেখাও</button>
-    <button data-q="status">✅ অবস্থা দেখাও</button>
-  </div>
   <button id="micBtn" class="mic-big" title="মুখে বলো">🎙 মুখে বলো — এখানে চাপ দাও</button>
-  <p id="voiceStatus" class="voice-status">🎙 বোতামে চাপ দিয়ে বাংলায় বলো, আমি শুনে কাজ করবো আর মুখে উত্তর দেবো।</p>
+  <p id="voiceStatus" class="voice-status"></p>
   <div class="chat-row">
-    <input id="chatInput" placeholder="অথবা এখানে লেখো… যেমন: রাত ৯টায় trigger সেট করো" autocomplete="off">
+    <input id="chatInput" placeholder="অথবা লেখো…" autocomplete="off">
     <button id="chatSend" class="primary">পাঠাও</button>
   </div>
-  <label class="speak-row"><input type="checkbox" id="speakToggle" checked> 🔊 Assistant মুখে উত্তর বলবে (default চালু)</label>
-  <label class="speak-row"><input type="checkbox" id="convToggle" checked> 🔁 কথোপকথন mode — উত্তর শেষে আবার নিজে শুনবে</label>
-  <div class="row btns">
-    <button id="voiceTestBtn">🔊 Voice test শোনো</button>
-    <a id="chromeLink" class="chrome-link" href="#" target="_blank" rel="noopener">🌐 Mic না চললে Chrome-এ খোলো</a>
+  <div class="row btns quick">
+    <button data-q="আজকের auto বিষয়ে ভিডিও বানাও">🎬 ভিডিও বানাও</button>
+    <button data-q="সকাল ৯টা দুপুর ১টা বিকেল ৫টা রাত ৯টায় trigger সেট করো">⏰ প্রতিদিন ৪ time</button>
+    <button data-q="সব approve করে সন্ধ্যা ৭:৩০ আর রাত ৯টায় publish সেট করো">✅ সব approve + publish queue</button>
+    <button data-q="schedule দেখাও">📋 Schedule</button>
   </div>
-  <p id="voiceNote" class="muted">Android app (WebView)-এর ভিতরে mic আটকাতে পারে। আটকালে উপরের “Chrome-এ খোলো” চাপো, সেখানে mic permission “Allow” দিলেই কথা বলা যাবে।</p>
 </section>
-
-<section class="card" data-section="rules">
-  <h2>📏 নিয়ম — Strict Gates (প্রতিটা ভিডিওতে প্রয়োগ হয়)</h2>
-  <ol id="rulesList" class="rules-list">
-    <li>HOOK: প্রথম ৩ সেকেন্ডে ফলাফল/সমস্যা+সংখ্যা, সালাম দিয়ে শুরু নয়।</li>
-    <li>গঠন: Hook → Promise+সৎ ফ্রি limit → নম্বরসহ step (শূন্য থেকে শেষ) → Warning → CTA+Loop।</li>
-    <li>মাঝের step-এ rehook kicker থাকবে।</li>
-    <li>শব্দসীমা: title সর্বোচ্চ ৮ শব্দ, sub সর্বোচ্চ ১২ শব্দ, সহজ বাংলা।</li>
-    <li>সততা: প্রমাণ ছাড়া “unlimited free” নয়, আসল limit warning-এ বলতে হবে।</li>
-    <li>Visual: পরপর একই icon/layout নয়, মুখে যা স্ক্রিনে তাই।</li>
-    <li>Auto idea: প্রতিদিন trending (Google Trends BD + খবর) থেকে বিষয়, আগেরটা repeat নয় — তোমাকে idea দিতে হবে না।</li>
-    <li>Publish gate: তোমার Final OK ছাড়া কিছু publish হবে না।</li>
-    <li>Quality gate: প্রতিটা ভিডিও code দিয়ে /100 score, দুর্বল হলে auto-repair।</li>
-  </ol>
-  <div class="row btns">
-    <button data-q="আজকের আইডিয়া দেখাও">💡 আজকের auto আইডিয়া দেখাও</button>
-    <button data-q="নিয়ম দেখাও">📏 নিয়ম মুখে শোনাও</button>
-  </div>
-  <p id="topicsNote" class="muted"></p>
-</section>
-
+</div>
+<div class="tabpage" data-page="video" hidden>
 <section class="card" data-section="new">
-  <h2><span class="handle" title="টেনে সাজান">⠿</span> নতুন ভিডিও</h2>
+  <h2>নতুন ভিডিও</h2>
   <label>ভিডিওর বিষয়</label>
   <textarea id="topic" rows="2" placeholder="যেমন: ফ্রি AI দিয়ে মোশন ভিডিও বানানো শিখুন"></textarea>
   <div class="row">
@@ -83,19 +58,17 @@
         <option value="600">১০ মিনিট</option><option value="1200">২০ মিনিট</option>
       </select></div>
   </div>
-  <p class="muted">🎨 Style হাতে বাছতে হবে না — বিষয়, type আর emotion দেখে AI নিজে মানানসই style বেছে নেবে (৭২টা style থেকে)। প্রতিটা scene-এ voice অনুযায়ী icon, image আর movement নিজে sync হবে। লম্বা ভিডিও (৪-২০ মিনিট) script/scene এখনই তৈরি হবে, MP4 render free CPU-তে সময় লাগবে — ৫ মিনিটের chunk-এ ভাগ করে render হবে।</p>
-  <div id="styleGrid" class="style-grid"></div>
+  
+  <details><summary>Style দেখো (AI নিজে বাছে)</summary><div id="styleGrid" class="style-grid"></div></details>
   <button id="createBtn" class="primary big">🎬 এক চাপে ভিডিও বানাও</button>
   <p id="progress" class="progress"></p>
 </section>
-
 <section class="card" data-section="projects">
   <h2><span class="handle">⠿</span> আমার প্রজেক্ট</h2>
   <div id="projectList" class="project-list"></div>
 </section>
-
 <section class="card" data-section="editor">
-  <h2><span class="handle">⠿</span> Editor ও Preview</h2>
+  <h2>Editor ও Preview</h2>
   <div id="editorEmpty" class="muted">আগে একটা ভিডিও বানান বা প্রজেক্ট খুলুন।</div>
   <div id="editorBody" hidden>
     <div class="editor-grid">
@@ -129,7 +102,7 @@
           <button id="renderBtn" class="primary">🎞 MP4 Render করো</button>
           <button id="mp4Btn">⬇ MP4 Download</button>
         </div>
-        <p class="muted">Render হয় Remotion দিয়ে (Phase 0 proof হয়ে গেছে)। Final OK ছাড়া publish হবে না।</p>
+        
       </div>
       <div class="edit-panel">
         <div class="row">
@@ -181,22 +154,21 @@
     </div>
   </div>
 </section>
-
-<section class="card" data-section="voice">
-  <h2><span class="handle">⠿</span> Voice, Music ও Cartoon</h2>
-  <div id="voiceInfo" class="muted"></div>
-  <h3>আমার clone voice sample (৫টা emotion)</h3>
-  <div id="cloneList"></div>
-  <h3>Music library (নিজের তৈরি, copyright-free)</h3>
-  <div id="musicList"></div>
-  <h3>Cartoon চরিত্র</h3>
-  <div id="charList" class="char-list"></div>
-  <p class="muted">Lip-sync শব্দের জোর অনুযায়ী মুখ নড়ে (approximate)। Voice চললে music নিজে কমে (auto-duck)।</p>
+</div>
+<div class="tabpage" data-page="schedule" hidden>
+<section class="card" data-section="publish">
+  <h2>✅ Publish queue</h2>
+  <p class="muted">একবার approve করলেই সময়মতো একটা করে যাবে — ঘুমালেও। YouTube/Facebook যুক্ত না হলে ready হয়ে অপেক্ষা করবে।</p>
+  <div class="row">
+    <div><label>Publish time ১</label><input type="time" id="pubTime1" value="19:30"></div>
+    <div><label>Publish time ২</label><input type="time" id="pubTime2" value="21:00"></div>
+  </div>
+  <button id="approveBatchBtn" class="primary big">✅ সব ভিডিও approve করে queue-তে সাজাও</button>
+  <div id="publishList"></div>
 </section>
-
 <section class="card" data-section="triggers">
-  <h2><span class="handle">⠿</span> Trigger / Time — প্রতিদিন automatic ভিডিও</h2>
-  <p class="muted">যত খুশি time যোগ করা যাবে। প্রতিটা time-এ ভিডিও তৈরি হয়ে queue-তে জমবে, আপনার OK-এর জন্য অপেক্ষা করবে।</p>
+  <h2>Trigger / Time — প্রতিদিন automatic ভিডিও</h2>
+  
   <div class="row">
     <div><label>সময় (ঢাকা)</label><input type="time" id="trTime" value="09:00"></div>
     <div><label>বিষয় (খালি রাখলে auto)</label><input id="trTopic" placeholder="বিষয়"></div>
@@ -209,20 +181,63 @@
   <button id="addTriggerBtn" class="primary">＋ আরেকটা time যোগ করো</button>
   <div id="triggerList"></div>
 </section>
-
 <section class="card" data-section="queue">
   <h2><span class="handle">⠿</span> Queue — তৈরি কাজের লাইন</h2>
   <div id="queueList"></div>
 </section>
-
+</div>
+<div class="tabpage" data-page="settings" hidden>
+<section class="card" data-section="voicesettings">
+  <h2>🔊 Voice</h2>
+  <label class="speak-row"><input type="checkbox" id="speakToggle" checked> Assistant মুখে উত্তর বলবে</label>
+  <label class="speak-row"><input type="checkbox" id="convToggle" checked> উত্তর শেষে আবার শুনবে</label>
+  <label>আওয়াজ (volume)</label>
+  <input type="range" id="voiceVolume" min="30" max="100" value="100">
+  <label>বলার গতি</label>
+  <input type="range" id="voiceRate" min="80" max="120" value="100">
+  <div class="row btns">
+    <button id="voiceTestBtn">🔊 Voice test শোনো</button>
+    <a id="chromeLink" class="chrome-link" href="#" target="_blank" rel="noopener">🌐 Mic না চললে Chrome-এ খোলো</a>
+  </div>
+  <p id="voiceNote" class="muted">Android app (WebView)-এর ভিতরে mic আটকালে Chrome-এ খুলে mic permission “Allow” দাও।</p>
+</section>
+<section class="card" data-section="rules">
+  <h2>📏 নিয়ম — Strict Gates (প্রতিটা ভিডিওতে প্রয়োগ হয়)</h2>
+  <ol id="rulesList" class="rules-list">
+    <li>HOOK: প্রথম ৩ সেকেন্ডে ফলাফল/সমস্যা+সংখ্যা, সালাম দিয়ে শুরু নয়।</li>
+    <li>গঠন: Hook → Promise+সৎ ফ্রি limit → নম্বরসহ step (শূন্য থেকে শেষ) → Warning → CTA+Loop।</li>
+    <li>মাঝের step-এ rehook kicker থাকবে।</li>
+    <li>শব্দসীমা: title সর্বোচ্চ ৮ শব্দ, sub সর্বোচ্চ ১২ শব্দ, সহজ বাংলা।</li>
+    <li>সততা: প্রমাণ ছাড়া “unlimited free” নয়, আসল limit warning-এ বলতে হবে।</li>
+    <li>Visual: পরপর একই icon/layout নয়, মুখে যা স্ক্রিনে তাই।</li>
+    <li>Auto idea: প্রতিদিন trending (Google Trends BD + খবর) থেকে বিষয়, আগেরটা repeat নয় — তোমাকে idea দিতে হবে না।</li>
+    <li>Publish gate: তোমার Final OK ছাড়া কিছু publish হবে না।</li>
+    <li>Quality gate: প্রতিটা ভিডিও code দিয়ে /100 score, দুর্বল হলে auto-repair।</li>
+  </ol>
+  <div class="row btns">
+    <button data-q="আজকের আইডিয়া দেখাও">💡 আজকের auto আইডিয়া দেখাও</button>
+    <button data-q="নিয়ম দেখাও">📏 নিয়ম মুখে শোনাও</button>
+  </div>
+  <p id="topicsNote" class="muted"></p>
+</section>
+<section class="card" data-section="voice">
+  <h2>Voice, Music ও Cartoon</h2>
+  <div id="voiceInfo" class="muted"></div>
+  <h3>আমার clone voice sample (৫টা emotion)</h3>
+  <div id="cloneList"></div>
+  <h3>Music library (নিজের তৈরি, copyright-free)</h3>
+  <div id="musicList"></div>
+  <h3>Cartoon চরিত্র</h3>
+  <div id="charList" class="char-list"></div>
+  
+</section>
 <section class="card" data-section="ai">
-  <h2><span class="handle">⠿</span> AI অবস্থা (টেনে ক্রম সাজান)</h2>
-  <p class="muted">একটার limit শেষ হলে পরেরটা নিজে ধরবে। সব শেষ হলে template দিয়ে draft হবে আর queue-তে retry থাকবে — কাজ থামবে না।</p>
+  <h2>AI অবস্থা (টেনে ক্রম সাজান)</h2>
+  
   <div id="providerList" class="provider-list"></div>
 </section>
-
+</div>
 </main>
-<footer>নিজের অ্যাপ, নিজের design — সম্পূর্ণ ফ্রি route-এ চলবে। Login/license আপাতত নেই।</footer>
 <script src="/static/app.js"></script>
 <script>if("serviceWorker" in navigator)navigator.serviceWorker.register("/static/sw.js").catch(()=>{});</script>
 </body>

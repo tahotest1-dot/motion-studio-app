@@ -62,9 +62,9 @@ def main():
               and all(x["time"] != "21:00" for x in ask("schedule দেখাও")["data"]["triggers"]), out["reply"])
         # publish gate
         out = ask("ভিডিওটা publish করো")
-        check("publish-এ confirm+Final OK gate", out["needs_confirmation"] and "Final OK" in out["reply"])
-        out = ask("ভিডিওটা publish করো", confirmed=True)
-        check("confirm হলেও publish হয়নি (যুক্ত নয়)", out["action"] == "publish_blocked")
+        check("publish সহজে বোঝায়, ভুয়া publish নয়", out["action"] == "publish_explain" and "যুক্ত নয়" in out["reply"])
+        out = ask("সব approve করে রাত ৯টায় publish সেট করো")
+        check("একবার batch approve serial queue", out["action"] == "publish_approved" and out["data"]["approved"] >= 1, out["reply"])
         # অজানা কথা = ভুল কাজ নয়, ছোট প্রশ্ন
         out = ask("আজ আবহাওয়া কেমন")
         check("অজানা কথায় clarification", out["needs_clarification"], out["reply"])

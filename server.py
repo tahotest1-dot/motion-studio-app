@@ -7,7 +7,7 @@ AI: Gemini -> Groq -> OpenRouter -> Z.AI -> Cloudflare rotation (env key থা�
 সব limit শেষ / key না থাকলে template fallback দিয়ে draft + queue-তে retry — কাজ থামবে না।
 কোনো আসল key এই code-এ নেই; সব env থেকে পড়ে।
 """
-import base64, html as _html, json, os, re, shutil, subprocess, threading, time, urllib.request, urllib.error, uuid
+import base64, html as _html, json, os, re, shutil, subprocess, threading, time, urllib.request, urllib.error, urllib.parse, uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -584,6 +584,76 @@ def pick_auto_topic():
     topic = f"{_EVERGREEN[0]} — {now_str()[:10]} আপডেট"
     return {"topic": topic, "source": "evergreen-new-angle", "score": 1, "raw_title": topic}
 
+
+# ---------- Publish queue: একবার batch approve, তারপর serially সময়মতো ----------
+# সৎ gate: YouTube/Facebook এখনো যুক্ত নয় (env token নেই) — তাই publish হবে না,
+# item "ready" হয়ে অপেক্ষা করবে। যুক্ত হলেই একই queue থেকে serially যাবে।
+def publish_connected():
+    return {"youtube": bool(os.environ.get("YT_REFRESH_TOKEN", "").strip()),
+            "facebook": bool(os.environ.get("FB_PAGE_TOKEN", "").strip())}
+def _publish_slots(times, count):
+    """আজ থেকে serial slot: প্রতিটা time-এ একটা করে, পার হয়ে গেলে পরের দিন।"""
+    from datetime import timedelta
+    now = datetime.now(TZ); slots = []
+    day = 0
+    while len(slots) < count:
+        for tm in sorted(times):
+            h, m = map(int, tm.split(":"))
+            dt = (now + timedelta(days=day)).replace(hour=h, minute=m, second=0, microsecond=0)
+            if dt > now:
+                slots.append(dt)
+                if len(slots) >= count: break
+        day += 1
+    return slots
+def approve_batch(times=None, platform="both", project_ids=None):
+    """সব/বাছা project একবারে Final OK + publish queue-তে serial সাজানো।"""
+    times = times or [t["time"] for t in STORE["triggers"] if t.get("enabled", True)] or ["19:30", "21:00"]
+    with LOCK:
+        projects = [x for x in STORE["projects"] if not project_ids or x["id"] in project_ids]
+        queued_ids = {q["project_id"] for q in STORE.setdefault("publish_queue", [])
+                      if q["status"] in ("approved_ready", "ready_waiting_connection")}
+        todo = [x for x in projects if x["id"] not in queued_ids]
+        slots = _publish_slots(times, len(todo))
+        made = []
+        for proj, slot in zip(todo, slots):
+            proj["stage"] = "final_ok"; proj["updated"] = now_str()
+            item = {"id": uuid.uuid4().hex[:8], "project_id": proj["id"], "topic": proj["topic"],
+                    "platform": platform, "publish_at": slot.strftime("%Y-%m-%d %H:%M"),
+                    "status": "approved_ready", "approved_at": now_str(), "note": ""}
+            STORE["publish_queue"].append(item); made.append(item)
+        STORE["publish_queue"].sort(key=lambda q: q["publish_at"])
+        save_store(STORE)
+    return made, times
+def publish_due_check():
+    """সময় হলে serially একটা করে: যুক্ত না থাকলে সৎভাবে ready-অপেক্ষা, ভুয়া publish নয়।"""
+    now = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
+    conn = publish_connected(); acted = []
+    with LOCK:
+        for q in sorted(STORE.get("publish_queue", []), key=lambda x: x["publish_at"]):
+            if q["status"] != "approved_ready" or q["publish_at"] > now:
+                continue
+            need = ["youtube", "facebook"] if q["platform"] == "both" else [q["platform"]]
+            missing = [n for n in need if not conn[n]]
+            if missing:
+                q["status"] = "ready_waiting_connection"
+                q["note"] = ("সময় হয়েছে, ভিডিও ready — কিন্তু " + "/".join(missing) +
+                             " এখনো যুক্ত নয়, তাই publish হয়নি। যুক্ত হলেই এই queue থেকে যাবে।")
+            else:
+                q["status"] = "ready_to_publish"
+                q["note"] = "যুক্ত আছে, publisher চালু হলেই যাবে।"
+            acted.append(q)
+            break  # serial: একবারে একটা
+        if acted: save_store(STORE)
+    return acted
+def _fmt_publish_queue():
+    q = STORE.get("publish_queue", [])
+    if not q: return "Publish queue খালি।"
+    conn = publish_connected()
+    head = "Publish queue (serial): "
+    body = " · ".join(f"{x['publish_at']} {x['topic'][:30]} [{x['status']}]" for x in q[:8])
+    tail = "" if all(conn.values()) else " YouTube/Facebook যুক্ত না হওয়া পর্যন্ত ready হয়ে অপেক্ষা করবে, publish হবে না।"
+    return head + body + tail
+
 # ---------- Trigger scheduler (Asia/Dhaka) ----------
 def scheduler():
     fired = set()
@@ -596,6 +666,7 @@ def scheduler():
                 if tr.get("enabled", True) and tr.get("time") == hm and key not in fired:
                     fired.add(key)
                     run_trigger(tr)
+            publish_due_check()
         except Exception:
             pass
         time.sleep(20)
@@ -632,41 +703,45 @@ _FIX = {"টিকার":"ট্রিগার","টাইগার":"ট্�
  "কার্টোন":"কার্টুন","কার্টুনটা":"কার্টুন","ইমোসন":"ইমোশন","ইমোশান":"ইমোশন","সমই":"সময়",
  "মুচো":"মুছো","মুছে":"মুছো","মুছুন":"মুছো","বাদদাও":"বাদ","সিডিউল":"schedule","শিডিউল":"schedule",
  "স্কেজুল":"schedule","টাইমটা":"টাইম","টপিকটা":"টপিক","বিষয়টা":"বিষয়","রেন্ডার":"render",
- "পাবলিশ":"publish","আপলোড":"publish","পোস্ট":"publish","উত্সাহী":"উৎসাহী","উৎসাহি":"উৎসাহী",
+ "পাবলিশ":"publish","আপলোড":"publish","পোস্ট":"publish","অ্যাপ্রুভ":"approve","এপ্রুভ":"approve","ওকে":"ok","রেন্ডার":"render","ডাউনলোড":"download","উত্সাহী":"উৎসাহী","উৎসাহি":"উৎসাহী",
  "বন্ধুসুলভ":"বন্ধুসুলভ","বিস্ময়":"অবাক","সিরিয়াস":"সিরিয়াস","হাসিখুশি":"হাসিখুশি",
  "টিউটোরিয়াল":"tutorial","খবর":"news","ডকুমেন্টারি":"documentary","বিজ্ঞাপন":"advertising",
  "গল্প":"story","লিস্ট":"list","টপ":"list","মোশন":"motion","সকাল":"সকাল","রাত":"রাত",
  "দুপুর":"দুপুর","বিকেল":"বিকেল","বিকাল":"বিকেল","সন্ধ্যা":"সন্ধ্যা","প্রতিদিন":"প্রতিদিন"}
 def _norm(text):
     t = str(text or "").translate(_BN_DIGITS).lower()
-    t = re.sub(r"[।,!?;:'\"()\[\]{}]", " ", t)
+    t = re.sub(r"(?<!\d):|:(?!\d)", " ", t)
+    t = re.sub(r"[।,!?;'\"()\[\]{}]", " ", t)
     words = [_FIX.get(w, w) for w in t.split()]
     return " ".join(words)
 def _has(t, *keys):
     return any(k in t for k in keys)
 def _parse_times(t):
-    """সকাল ৯টা / রাত ৯:৩০ / নয়টা / 9 baje / 21:00 — সব রকম থেকে 24h time list।"""
-    out = []
-    def add(h, m=0, period=""):
-        h, m = int(h), int(m)
-        if period in ("রাত","সন্ধ্যা","বিকেল") and h < 12: h += 12
-        if period == "দুপুর" and h < 12: h += 12
+    """সকাল ৯টা / রাত ৯:৩০ / নয়টা / 21:00 — duplicate ছাড়া 24h time list।"""
+    out, spans = [], []
+    def taken(m):
+        return any(m.start() < b and m.end() > a for a, b in spans)
+    def add(h, mnt=0, period=""):
+        h, mnt = int(h), int(mnt)
+        if period in ("রাত","সন্ধ্যা","বিকেল","দুপুর") and h < 12: h += 12
         if period == "সকাল" and h == 12: h = 0
-        if 0 <= h <= 23 and 0 <= m <= 59:
-            v = f"{h:02d}:{m:02d}"
+        if 0 <= h <= 23 and 0 <= mnt <= 59:
+            v = f"{h:02d}:{mnt:02d}"
             if v not in out: out.append(v)
     for m in re.finditer(r"(সকাল|দুপুর|বিকেল|সন্ধ্যা|রাত)?\s*(\d{1,2})[:.](\d{2})", t):
-        add(m.group(2), m.group(3), m.group(1) or "")
+        spans.append(m.span()); add(m.group(2), m.group(3), m.group(1) or "")
     for m in re.finditer(r"(সকাল|দুপুর|বিকেল|সন্ধ্যা|রাত)\s*(\d{1,2})(?:টা|টায়| baje)?", t):
-        add(m.group(2), 0, m.group(1))
+        if taken(m): continue
+        spans.append(m.span()); add(m.group(2), 0, m.group(1))
     for m in re.finditer(r"(?<!\d)(\d{1,2})\s*(?:টায়|টা(?!র)|baje|বাজে)(?!\d)", t):
-        h = int(m.group(1))
-        # period ছাড়া ১-৭টা হলে বিকেল/রাত ধরা (ভিডিও posting-এর স্বাভাবিক সময়), ৮-১২ সকাল/দুপুর যেমন আছে
+        if taken(m): continue
+        spans.append(m.span()); h = int(m.group(1))
         add(h + 12 if 1 <= h <= 7 else h)
     for word, num in _BN_NUM.items():
-        if num and re.search(rf"(সকাল|দুপুর|বিকেল|সন্ধ্যা|রাত)?\s*{word}টা", t):
-            m = re.search(rf"(সকাল|দুপুর|বিকেল|সন্ধ্যা|রাত)?\s*{word}টা", t)
-            period = m.group(1) or ""
+        if not num: continue
+        for m in re.finditer(rf"(সকাল|দুপুর|বিকেল|সন্ধ্যা|রাত)?\s*{word}টা", t):
+            if taken(m): continue
+            spans.append(m.span()); period = m.group(1) or ""
             if period: add(num, 0, period)
             else: add(num + 12 if 1 <= num <= 7 else num)
     return out
@@ -730,13 +805,110 @@ def assistant_command(raw, confirmed=False):
     wants_video = _has(t, "ভিডিও বানাও", "ভিডিও তৈরি", "video banao", "video bana", "ভিডিও করো", "বানাও")
     wants_trigger = _has(t, "ট্রিগার", "trigger", "টাইম", "time", "schedule", "সময় সেট", "প্রতিদিন")
 
-    # --- publish: কখনো নিজে publish নয়, Final OK gate + confirm ---
+    # --- Publish queue: একবার batch approve, serially সময়মতো (ঘুমালেও) ---
+    wants_approve = _has(t, "approve", "final ok", "সব ok", "সবগুলো ok", "queue সেট", "publish সেট", "publish queue")
+    if wants_approve or (wants_publish and _has(t, "সব", "queue", "serial", "একটা করে", "সময়মতো")):
+        if not STORE["projects"]:
+            return _reply("Approve করার মতো ভিডিও নেই — আগে একটা ভিডিও বানাই?", action="approve_none")
+        platform = "youtube" if "youtube" in t or "ইউটিউব" in t else ("facebook" if "facebook" in t or "ফেসবুক" in t else "both")
+        only_last = _has(t, "শেষ ভিডিও", "এই ভিডিও", "এটা")
+        made, used = approve_batch(times or None, platform,
+                                   [STORE["projects"][0]["id"]] if only_last else None)
+        if not made:
+            return _reply("সব ভিডিও আগেই approve হয়ে queue-তে আছে। " + _fmt_publish_queue(), action="publish_queue")
+        conn = publish_connected()
+        honest = "" if all(conn.values()) else " সৎ কথা: YouTube/Facebook এখনো যুক্ত নয়, তাই সময় হলে ready হয়ে অপেক্ষা করবে — যুক্ত হলেই এই queue থেকে একটা করে যাবে, তোমাকে আর approve করতে হবে না।"
+        return _reply(f"✅ একবারে {len(made)}টা ভিডিও approve করে publish queue-তে সাজিয়েছি ({', '.join(used)}-এ একটা করে, serially)। "
+                      + _fmt_publish_queue() + honest,
+                      action="publish_approved", data={"approved": len(made), "times": used})
+    if wants_publish and wants_list:
+        return _reply(_fmt_publish_queue(), action="publish_queue")
     if wants_publish:
+        return _reply("Publish queue তৈরি আছে। শুধু বলো “সব approve করে রাত ৯টায় publish সেট করো” — একবার approve করলেই সময়মতো একটা করে যাবে। "
+                      "তবে YouTube/Facebook এখনো যুক্ত নয়, যুক্ত না হলে ready হয়ে অপেক্ষা করবে। " + _fmt_publish_queue(),
+                      action="publish_explain")
+
+    # --- Full app control: render/audio/open/duplicate/backup/queue/trigger run ---
+    last = STORE["projects"][0] if STORE["projects"] else None
+    if _has(t, "render", "mp4 বানাও", "ভিডিও download"):
+        if not last: return _reply("Render করার ভিডিও নেই।", action="render_none")
+        job = {"id": uuid.uuid4().hex[:8], "kind": "render", "project_id": last["id"],
+               "topic": last["topic"], "status": "render চলছে…", "created": now_str()}
+        with LOCK: STORE["queue"].insert(0, job); save_store(STORE)
+        threading.Thread(target=run_render_job, args=(job["id"],), daemon=True).start()
+        return _reply(f"🎞 “{last['topic'][:50]}” render শুরু করেছি। শেষ হলে MP4 download করা যাবে।",
+                      action="render_started", data={"project_id": last["id"], "tab": "video"})
+    if _has(t, "voice বানাও", "audio বানাও", "গান বসাও", "music বসাও"):
+        if not last: return _reply("ভিডিও নেই।", action="audio_none")
+        try:
+            audio = build_project_audio(last)
+            with LOCK:
+                last["audio"] = {k: audio[k] for k in ("seconds", "sync_plan", "voice_route", "honest_note")}
+                save_store(STORE)
+            return _reply(f"🎙 Voice+music তৈরি ({audio['seconds']} সেকেন্ড)।", action="audio_done",
+                          data={"project_id": last["id"]})
+        except Exception as e:
+            return _reply(f"Voice বানাতে সমস্যা: {e}", action="audio_fail")
+    if _has(t, "খোলো", "খুলো", "open") and _has(t, "ভিডিও", "project", "প্রজেক্ট", "শেষ"):
+        if not last: return _reply("খোলার মতো ভিডিও নেই।", action="open_none")
+        return _reply(f"খুলছি: “{last['topic'][:60]}”।", action="open_project",
+                      data={"project_id": last["id"], "tab": "video"})
+    if _has(t, "কপি করো", "duplicate"):
+        if not last: return _reply("কপি করার ভিডিও নেই।", action="dup_none")
+        import copy as _copy
+        q = _copy.deepcopy(last); q["id"] = uuid.uuid4().hex[:10]
+        q["topic"] += " (কপি)"; q["created"] = q["updated"] = now_str()
+        with LOCK: STORE["projects"].insert(0, q); save_store(STORE)
+        return _reply(f"✅ কপি হয়েছে: “{q['topic'][:60]}”।", action="duplicated", data={"project_id": q["id"]})
+    if wants_delete and _has(t, "ভিডিও", "project", "প্রজেক্ট") and not wants_trigger:
+        if not last: return _reply("মুছার ভিডিও নেই।", action="delete_none")
         if not confirmed:
-            return _reply("বুঝেছি: ভিডিও publish করতে চাও। Publish-এর আগে তোমার Final OK লাগবে, আর YouTube/Facebook এখনো যুক্ত নয় — তাই এখন publish করা যাবে না। ঠিক বুঝেছি?",
-                          action="publish_blocked", confirm={"command": raw})
-        return _reply("Publish হয়নি: YouTube/Facebook যুক্ত নয়, Final OK ছাড়া publish হবে না। ভিডিও queue-তে তৈরি রাখা আছে।",
-                      action="publish_blocked")
+            return _reply(f"বুঝেছি: শেষ ভিডিও “{last['topic'][:50]}” মুছে ফেলবো। ঠিক আছে?",
+                          action="project_delete_confirm", confirm={"command": raw})
+        with LOCK:
+            STORE["projects"] = [x for x in STORE["projects"] if x["id"] != last["id"]]
+            save_store(STORE)
+        return _reply("✅ ভিডিও মুছে ফেলেছি।", action="project_deleted")
+    if _has(t, "queue দেখাও", "কাজের লাইন", "queue list"):
+        if not STORE["queue"]: return _reply("Queue খালি। " + _fmt_publish_queue(), action="queue_list")
+        return _reply("Queue: " + " · ".join(f"{q['topic'][:30]} [{q['status']}]" for q in STORE["queue"][:6])
+                      + "। " + _fmt_publish_queue(), action="queue_list")
+    if _has(t, "trigger চালাও", "এখনই চালাও", "trigger run"):
+        if not STORE["triggers"]: return _reply("Trigger নেই — আগে time সেট করো।", action="trigger_none")
+        tr = next((x for x in STORE["triggers"] if x["time"] in times), STORE["triggers"][0])
+        made = run_trigger(tr)
+        return _reply(f"✅ {tr['time']}-এর trigger এখনই চালিয়েছি, {len(made)}টা ভিডিও তৈরি।",
+                      action="trigger_ran", data={"made": made})
+    if _has(t, "trigger বন্ধ", "trigger চালু", "pause", "resume"):
+        on = _has(t, "চালু", "resume")
+        with LOCK:
+            for x in STORE["triggers"]:
+                if not times or x["time"] in times: x["enabled"] = on
+            save_store(STORE)
+        return _reply(("✅ Trigger চালু করেছি। " if on else "⏸ Trigger বন্ধ করেছি। ") + _fmt_triggers(),
+                      action="trigger_toggle")
+    if _has(t, "backup", "ব্যাকআপ"):
+        d = BASE / "data" / "backups"; d.mkdir(parents=True, exist_ok=True)
+        f = d / f"store-{datetime.now(TZ).strftime('%Y%m%d-%H%M%S')}.json"
+        with LOCK: f.write_text(json.dumps(STORE, ensure_ascii=False, indent=1), encoding="utf-8")
+        return _reply(f"✅ Backup নিয়েছি ({len(STORE['projects'])} project, {len(STORE['triggers'])} trigger)।",
+                      action="backup")
+    if _has(t, "আওয়াজ বাড়াও", "জোরে বলো", "volume বাড়াও"):
+        return _reply("🔊 আওয়াজ বাড়িয়ে দিলাম, এখন জোরে স্পষ্ট শুনবে।", action="voice_volume",
+                      data={"client_action": "volume_up"})
+    if _has(t, "আওয়াজ কমাও", "আস্তে বলো", "volume কমাও"):
+        return _reply("🔉 আওয়াজ কমিয়ে দিলাম।", action="voice_volume",
+                      data={"client_action": "volume_down"})
+    if _has(t, "মুখে বলা বন্ধ", "চুপ করো", "voice বন্ধ"):
+        return _reply("ঠিক আছে, মুখে বলা বন্ধ — লিখে উত্তর দেবো।", action="voice_off",
+                      data={"client_action": "speak_off"})
+    if _has(t, "মুখে বলো চালু", "voice চালু", "কথা বলো"):
+        return _reply("🔊 মুখে বলা চালু করলাম।", action="voice_on",
+                      data={"client_action": "speak_on"})
+    if _has(t, "settings খোলো", "সেটিংস"):
+        return _reply("⚙️ Settings খুলছি।", action="open_tab", data={"tab": "settings"})
+    if _has(t, "schedule খোলো", "trigger খোলো"):
+        return _reply("⏰ Schedule খুলছি।", action="open_tab", data={"tab": "schedule"})
 
     # --- destructive: মুছা — একবার confirm, তারপর পুরো শেষ ---
     if wants_delete and (wants_trigger or times or _has(t, "সব")):
@@ -783,12 +955,14 @@ def assistant_command(raw, confirmed=False):
                       data={"triggers": STORE["triggers"]})
 
     # --- emotion/style/kind/type বদল (পরের ভিডিওর জন্য, বললে শেষ ভিডিওতেও) ---
-    if (emotion or kind or vtype or seconds) and _has(t, "ইমোশন", "emotion", "করো", "দাও", "বদল", "style", "স্টাইল") and not wants_video:
+    size_m = re.search(r"(9:16|16:9|1:1|4:5)", t)
+    if (emotion or kind or vtype or seconds or size_m) and _has(t, "ইমোশন", "emotion", "করো", "দাও", "বদল", "style", "স্টাইল", "size", "সাইজ") and not wants_video:
         with LOCK:
             if emotion: d["emotion"] = emotion
             if kind: d["kind"] = kind
             if vtype: d["video_type"] = vtype
             if seconds: d["seconds"] = seconds
+            if size_m: d["size"] = size_m.group(1)
             applied = ""
             if _has(t, "এই ভিডিও", "শেষ ভিডিও", "এটার") and STORE["projects"]:
                 p = STORE["projects"][0]
@@ -859,9 +1033,105 @@ def assistant_command(raw, confirmed=False):
         return _reply("বললেই হবে: “সকাল ৯টা আর রাত ৯টায় trigger সেট করো”, “ফ্রি AI নিয়ে ভিডিও বানাও”, "
                       "“কার্টুন ভিডিও বানাও, emotion হাসিখুশি”, “schedule দেখাও”, “রাত ৯টার trigger মুছো”।",
                       action="help")
+    # --- সাধারণ কথা/প্রশ্ন: সত্যিকারের helpful assistant ---
+    if _has(t, "আসসালামু", "হ্যালো", "হাই", "hello", "কেমন আছো", "কেমন আছেন"):
+        return _reply("ওয়ালাইকুম আসসালাম! আমি ভালো আছি। বলো, আজ কী করবো — ভিডিও বানাবো, trigger সেট করবো, নাকি schedule দেখাবো?", action="greeting")
+    if _has(t, "ধন্যবাদ", "thanks", "শুকরিয়া"):
+        return _reply("স্বাগতম! আর কিছু লাগলে শুধু বলো, আমি করে দেবো।", action="thanks")
+    if _has(t, "কয়টা বাজে", "সময় কত", "আজ কি বার", "আজ কী বার", "তারিখ"):
+        return _reply(f"এখন ঢাকার সময় {now_str()}।", action="time")
+    if _has(t, "তুমি কে", "তোমার নাম"):
+        return _reply("আমি মোশন কারিগরের assistant। তুমি বললেই ভিডিও, trigger, schedule — সব কাজ আমি নিজে করি।", action="identity")
+    # command নয় এমন প্রশ্নে AI দিয়ে ছোট, সহজ বাংলায় উত্তর (key থাকলে)
+    if _has(t, "কি", "কী", "কেন", "কিভাবে", "কীভাবে", "কখন", "কোথায়", "কোন", "বলো তো", "?") or len(t.split()) >= 4:
+        for pid in STORE["settings"]["provider_order"]:
+            st = next((x for x in provider_status() if x["id"] == pid), None)
+            if not st or not st["key_set"]: continue
+            try:
+                ans = call_provider(pid,
+                    "তুমি মোশন কারিগর app-এর বন্ধুসুলভ assistant। ব্যবহারকারী সহজ বাংলায় কথা বলে, "
+                    "voice transcription-এ ভুল থাকতে পারে — আসল মানেটা বুঝে নাও। "
+                    "সর্বোচ্চ ৩-৪ লাইনে সহজ, স্পষ্ট বাংলায় উত্তর দাও। ভিডিও/trigger/schedule-এর "
+                    "কাজ হলে বলো শুধু বললেই তুমি করে দেবে। প্রশ্ন: " + str(raw)[:500])
+                ans = re.sub(r"[*#`]", "", ans).strip()
+                if ans:
+                    return _reply(ans[:900], action="ai_answer", data={"provider": pid})
+            except Exception:
+                continue
     # সত্যি ambiguous — ভুল কাজ না করে ছোট প্রশ্ন
     return _reply(f"ঠিক বুঝিনি: “{str(raw)[:60]}” — ভিডিও বানাবো, trigger সেট করবো, নাকি schedule দেখাবো?",
                   action="clarify", clarify="ভিডিও / trigger / schedule?")
+
+
+# ---------- জোরে, স্পষ্ট বাংলা voice output (assistant-এর মুখের উত্তর) ----------
+# ক্রম: Gemini TTS (key থাকলে, সবচেয়ে স্পষ্ট) -> Google free Bangla TTS -> client native/web speech।
+# Gemini PCM peak-normalize করে জোরে করা হয়, যাতে দুর্বল/ভেজা না শোনায়।
+import io, struct, wave as _wave
+def _pcm_to_loud_wav(pcm, rate=24000):
+    n = len(pcm)//2
+    if not n: raise ValueError("empty pcm")
+    samples = list(struct.unpack(f"<{n}h", pcm[:n*2]))
+    peak = max(1, max(abs(x) for x in samples))
+    rms = (sum(x*x for x in samples)/len(samples)) ** 0.5 or 1
+    # RMS target -15 dBFS (জোরে, স্পষ্ট), peak clip নয়
+    gain = min(24.0, (0.18*32767)/rms, (0.97*32767)/peak)
+    samples = [max(-32767, min(32767, int(x*gain))) for x in samples]
+    buf = io.BytesIO()
+    with _wave.open(buf, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
+        w.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+    return buf.getvalue(), round(gain, 2)
+
+def _gemini_tts(text):
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not key: raise ValueError("no gemini key")
+    model = os.environ.get("GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts")
+    voice = os.environ.get("GEMINI_TTS_VOICE", "Kore")
+    prompt = ("নিচের লেখাটা স্পষ্ট, জোরে, স্বাভাবিক বন্ধুসুলভ বাংলায় বলো। "
+              "ধীরে নয়, পরিষ্কার উচ্চারণে: " + text)
+    d = _http_json(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        {"contents": [{"parts": [{"text": prompt}]}],
+         "generationConfig": {"responseModalities": ["AUDIO"],
+           "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}}},
+        {"x-goog-api-key": key}, timeout=60)
+    part = d["candidates"][0]["content"]["parts"][0]["inlineData"]
+    pcm = base64.b64decode(part["data"])
+    rate = 24000
+    m = re.search(r"rate=(\d+)", part.get("mimeType", ""))
+    if m: rate = int(m.group(1))
+    wav, gain = _pcm_to_loud_wav(pcm, rate)
+    return wav, "audio/wav", f"gemini-tts gain={gain}"
+
+def _google_tts(text):
+    # free, key লাগে না; লম্বা লেখা টুকরো করে জোড়া
+    chunks, cur = [], ""
+    for word in text.split():
+        if len(cur) + len(word) + 1 > 180:
+            chunks.append(cur); cur = word
+        else:
+            cur = (cur + " " + word).strip()
+    if cur: chunks.append(cur)
+    audio = b""
+    for c in chunks[:6]:
+        url = ("https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=bn&q="
+               + urllib.parse.quote(c))
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            audio += r.read()
+    if len(audio) < 500: raise ValueError("google tts empty")
+    return audio, "audio/mpeg", "google-free-tts"
+
+def synth_speech(text):
+    text = re.sub(r"[*#`_>]", "", str(text or "")).strip()[:900]
+    if not text: raise ValueError("empty text")
+    errors = []
+    for fn in (_gemini_tts, _google_tts):
+        try:
+            return fn(text)
+        except Exception as e:
+            errors.append(f"{fn.__name__}: {type(e).__name__}")
+    raise RuntimeError("; ".join(errors))
 
 # ---------- HTTP ----------
 class H(BaseHTTPRequestHandler):
@@ -906,10 +1176,13 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"app": APP_NAME, "time_dhaka": now_str(),
                 "providers": provider_status(STORE["settings"]["provider_order"]),
                 "styles": len(STYLES), "projects": len(STORE["projects"]),
-                "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"]), "assistant": True, "assistant_defaults": _defaults(), "rules": RULES, "duration_options": DURATION_OPTIONS, "voice": {"recognition": "bn-BD", "spoken_reply_default": True}})
+                "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"]), "assistant": True, "assistant_defaults": _defaults(), "rules": RULES, "duration_options": DURATION_OPTIONS, "voice": {"recognition": "bn-BD", "spoken_reply_default": True, "tts": "gemini->google->native", "loud_normalized": True}})
         if path == "/api/topics":
             return self._send(200, {"topics": fetch_trending(),
                 "note": "Google Trends BD + Google News BD থেকে auto; আগের বিষয় repeat হবে না"})
+        if path == "/api/publish-queue":
+            return self._send(200, {"publish_queue": STORE.get("publish_queue", []),
+                                    "connected": publish_connected()})
         if path == "/api/rules":
             return self._send(200, {"rules": RULES})
         if path == "/api/bootstrap":
@@ -925,7 +1198,8 @@ class H(BaseHTTPRequestHandler):
                 "custom_styles": STORE.get("custom_styles", []),
                 "favorites": STORE.get("favorites", []),
                 "projects": STORE["projects"], "triggers": STORE["triggers"], "rules": RULES,
-                "queue": STORE["queue"], "settings": STORE["settings"]})
+                "queue": STORE["queue"], "publish_queue": STORE.get("publish_queue", []),
+                "publish_connected": publish_connected(), "settings": STORE["settings"]})
         m = re.match(r"^/api/characters/([\w-]+)\.svg$", path)
         if m:
             from urllib.parse import parse_qs, urlparse
@@ -1069,8 +1343,25 @@ class H(BaseHTTPRequestHandler):
             if not tr:
                 return self._send(404, {"error": "trigger নেই"})
             return self._send(200, {"made_project_ids": run_trigger(tr)})
+        if path == "/api/publish/approve-batch":
+            times = [t for t in b.get("times", []) if re.match(r"^\d{2}:\d{2}$", str(t))]
+            made, used = approve_batch(times or None, str(b.get("platform", "both")),
+                                       b.get("project_ids") or None)
+            return self._send(200, {"approved": made, "times": used,
+                "publish_queue": STORE.get("publish_queue", []),
+                "connected": publish_connected(),
+                "note": "একবার approve হয়েছে; সময়মতো serially যাবে। YouTube/Facebook যুক্ত না হলে ready হয়ে অপেক্ষা করবে।"})
+        if path == "/api/publish/check":
+            return self._send(200, {"acted": publish_due_check(),
+                                    "publish_queue": STORE.get("publish_queue", [])})
         if path == "/api/topics/refresh":
             return self._send(200, {"topics": fetch_trending(force=True)})
+        if path == "/api/tts":
+            try:
+                audio, ctype, route = synth_speech(b.get("text", ""))
+                return self._send(200, audio, ctype, {"X-Voice-Route": route})
+            except Exception as e:
+                return self._send(503, {"error": "server voice হয়নি, ফোনের voice চলবে", "detail": str(e)[:200]})
         if path == "/api/assistant":
             text = str(b.get("text", "")).strip()
             if not text:
@@ -1105,7 +1396,7 @@ class H(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         path = self.path.split("?")[0]
-        m = re.match(r"^/api/(projects|triggers|queue)/([\w-]+)$", path)
+        m = re.match(r"^/api/(projects|triggers|queue|publish_queue)/([\w-]+)$", path)
         if not m:
             return self._send(404, {"error": "পাওয়া যায়নি"})
         with LOCK:
