@@ -196,7 +196,9 @@ function renderPreview(s){
   $("pvKicker").textContent=s.kicker||""; $("pvKicker").style.color=cur.colors.accent;
   $("pvIcon").textContent = s.layout==="text" ? "" : (ICON_GLYPH[s.icon]||"✦");
   $("pvTitle").textContent=s.title; $("pvSub").textContent=s.sub||"";
-  $("pvCaption").textContent=s.voice_line||s.title;
+  $("pvCaption").textContent=s.subtitle||s.voice_line||s.title;
+  pv.dataset.movement=s.movement||"pop";
+  pv.title=`${s.start??0}s–${s.end??""}s · ${s.movement||""} · ${s.image_keyword||""}`;
   const pc=$("pvChar");
   if(s.character){ pc.innerHTML=`<img alt="চরিত্র" src="/api/characters/${s.character}.svg?mouth=${encodeURIComponent("অল্প খোলা")}">`;
     pc.style.display="block"; } else pc.style.display="none";
@@ -296,18 +298,27 @@ function bubble(text, who){
   const d=document.createElement("div"); d.className="bubble "+who; d.textContent=text;
   $("chatLog").appendChild(d); $("chatLog").scrollTop=$("chatLog").scrollHeight; return d;
 }
-function speak(text){
-  if(!$("speakToggle").checked || !("speechSynthesis" in window)) return;
+let voicesReady=[];
+function loadVoices(){ if("speechSynthesis" in window) voicesReady=speechSynthesis.getVoices()||[]; }
+if("speechSynthesis" in window){ loadVoices(); speechSynthesis.onvoiceschanged=loadVoices; }
+function speak(text, thenListen){
+  // মুখে উত্তর default ON; বাংলা voice না থাকলে যেকোনো voice-এ বলবে
+  if(!$("speakToggle").checked || !("speechSynthesis" in window)){
+    if(thenListen) maybeListenAgain(); return; }
   try{ speechSynthesis.cancel();
-    const u=new SpeechSynthesisUtterance(text); u.lang="bn-BD";
-    const v=speechSynthesis.getVoices().find(v=>v.lang&&v.lang.startsWith("bn"));
-    if(v) u.voice=v; speechSynthesis.speak(u); }catch(e){}
+    const u=new SpeechSynthesisUtterance(text); u.lang="bn-BD"; u.rate=0.95;
+    const v=voicesReady.find(v=>v.lang&&v.lang.toLowerCase().startsWith("bn"))
+          || voicesReady[0];
+    if(v) u.voice=v;
+    u.onend=()=>{ if(thenListen) maybeListenAgain(); };
+    u.onerror=()=>{ if(thenListen) maybeListenAgain(); };
+    speechSynthesis.speak(u); }catch(e){ if(thenListen) maybeListenAgain(); }
 }
 async function askAssistant(text, confirmed=false){
   if(!confirmed) bubble(text,"me");
   try{
     const out=await api("/api/assistant","POST",{text,confirmed});
-    const b=bubble(out.reply,"bot"); speak(out.reply);
+    const b=bubble(out.reply,"bot"); speak(out.reply, !out.needs_confirmation);
     if(out.needs_confirmation){
       const row=document.createElement("div"); row.className="confirm-btns";
       const yes=document.createElement("button"); yes.className="primary"; yes.textContent="✅ হ্যাঁ, ঠিক আছে";
@@ -325,15 +336,55 @@ $("chatInput").addEventListener("keydown",e=>{ if(e.key==="Enter") $("chatSend")
 document.querySelectorAll("[data-q]").forEach(b=>b.onclick=()=>askAssistant(b.dataset.q));
 (function voice(){
   const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
-  if(!SR){ $("voiceNote").textContent="এই browser-এ voice শোনা যাবে না — লিখে বললেই হবে। (Chrome-এ voice চলবে)";
-    $("micBtn").disabled=true; return; }
-  const rec=new SR(); rec.lang="bn-BD"; rec.interimResults=false;
-  rec.onresult=e=>{ const said=e.results[0][0].transcript;
-    $("micBtn").classList.remove("listening"); askAssistant(said); };
-  rec.onerror=()=>{ $("micBtn").classList.remove("listening");
-    $("voiceNote").textContent="শুনতে পাইনি — আবার 🎙 চাপো, বা লিখে বলো।"; };
-  rec.onend=()=>$("micBtn").classList.remove("listening");
-  $("micBtn").onclick=()=>{ try{ rec.start(); $("micBtn").classList.add("listening");
-    $("voiceNote").textContent="শুনছি… বলো"; }catch(e){} };
+  const status=m=>{ $("voiceStatus").textContent=m; };
+  // Chrome-এ খোলার link (WebView mic আটকালে)
+  const chrome=$("chromeLink");
+  chrome.href=/Android/i.test(navigator.userAgent)
+    ? `intent://${location.host}/#Intent;scheme=https;package=com.android.chrome;end`
+    : location.href;
+  $("voiceTestBtn").onclick=()=>{ $("speakToggle").checked=true;
+    speak("হ্যালো! আমি তোমার assistant। মুখে বললেই আমি কাজ করবো।", false); };
+  if(!SR){
+    status("⚠️ এই app-এর ভিতরে mic চলছে না (WebView বাধা)। নিচের “Chrome-এ খোলো” চাপো, সেখানে Allow দিলেই কথা বলা যাবে। লিখেও বলা যাবে।");
+    $("micBtn").onclick=()=>status("⚠️ Mic এখানে আটকাচ্ছে — “Chrome-এ খোলো” চাপো, তারপর mic permission Allow দাও।");
+    window.maybeListenAgain=()=>{};
+    return;
+  }
+  const rec=new SR(); rec.lang="bn-BD"; rec.interimResults=true; rec.continuous=false;
+  let listening=false;
+  const ERR={
+    "not-allowed":"⚠️ Mic permission দেওয়া হয়নি। Browser-এর ঠিকানা বারের পাশে 🔒/ⓘ চাপো → Permissions → Microphone → Allow করো। App-এর ভিতরে হলে “Chrome-এ খোলো” দিয়ে Chrome-এ Allow দাও।",
+    "service-not-allowed":"⚠️ এই app-এ voice service আটকাচ্ছে (WebView)। “Chrome-এ খোলো” চাপো, Chrome-এ mic চলবে।",
+    "audio-capture":"⚠️ Mic পাওয়া যাচ্ছে না — অন্য app mic ব্যবহার করছে কিনা দেখো, তারপর আবার চাপো।",
+    "network":"⚠️ নেটওয়ার্ক সমস্যায় শোনা যায়নি — internet চালু করে আবার 🎙 চাপো।",
+    "no-speech":"কিছু শুনতে পাইনি — আবার 🎙 চাপো আর বাংলায় বলো।",
+    "aborted":"শোনা বন্ধ হয়েছে — আবার 🎙 চাপো।"};
+  rec.onstart=()=>{ listening=true; $("micBtn").classList.add("listening");
+    $("micBtn").textContent="🔴 শুনছি… বলো"; status("🔴 শুনছি… বাংলায় বলো।"); };
+  rec.onresult=e=>{
+    let interim="", final="";
+    for(const r of e.results){ if(r.isFinal) final+=r[0].transcript; else interim+=r[0].transcript; }
+    if(interim) status("শুনছি: "+interim);
+    if(final.trim()){ status("শুনেছি: "+final.trim()); askAssistant(final.trim()); }
+  };
+  rec.onerror=e=>{ status(ERR[e.error]||("⚠️ শুনতে সমস্যা ("+e.error+") — আবার 🎙 চাপো, বা লিখে বলো।")); };
+  rec.onend=()=>{ listening=false; $("micBtn").classList.remove("listening");
+    $("micBtn").textContent="🎙 মুখে বলো — এখানে চাপ দাও"; };
+  function startListen(){
+    if(listening) return;
+    try{ rec.start(); }
+    catch(e){ status("⚠️ Mic শুরু হয়নি — একটু পরে আবার 🎙 চাপো। App-এ আটকালে Chrome-এ খোলো।"); }
+  }
+  window.maybeListenAgain=()=>{
+    if($("convToggle").checked) setTimeout(startListen, 400); };
+  $("micBtn").onclick=async()=>{
+    // আগে mic permission যাচাই, যাতে error বাংলায় পরিষ্কার বোঝা যায়
+    if(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia){
+      try{ const st=await navigator.mediaDevices.getUserMedia({audio:true});
+        st.getTracks().forEach(t=>t.stop()); }
+      catch(e){ status(ERR["not-allowed"]); return; }
+    }
+    startListen();
+  };
 })();
 bubble("আসসালামু আলাইকুম! আমি তোমার assistant। বলো কী করতে হবে — trigger সেট, ভিডিও বানানো, schedule দেখা, সব আমি করবো।","bot");

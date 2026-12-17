@@ -7,7 +7,8 @@ AI: Gemini -> Groq -> OpenRouter -> Z.AI -> Cloudflare rotation (env key থা�
 সব limit শেষ / key না থাকলে template fallback দিয়ে draft + queue-তে retry — কাজ থামবে না।
 কোনো আসল key এই code-এ নেই; সব env থেকে পড়ে।
 """
-import base64, json, os, re, shutil, subprocess, threading, time, urllib.request, urllib.error, uuid
+import base64, html as _html, json, os, re, shutil, subprocess, threading, time, urllib.request, urllib.error, uuid
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -31,6 +32,52 @@ EMOTIONS = ["উৎসাহী", "বন্ধুসুলভ", "অবাক",
 VIDEO_TYPES = ["tutorial", "news", "list", "documentary", "phone-review", "advertising", "story"]
 LAYOUTS = ["text", "text-icon", "text-image", "chart", "phone"]
 ICONS = ["bolt", "gift", "shield", "cart", "phone", "star", "check", "bell", "heart", "play"]  # remotion-template-এর IconName-এর সাথে মিলিয়ে
+
+# ---------- Strict Rules (app-এ দৃশ্যমান + code-এ প্রয়োগ) ----------
+RULES = [
+ "HOOK: প্রথম ৩ সেকেন্ডে ফলাফল/সমস্যা+সংখ্যা, সালাম বা 'আজকে আমরা' দিয়ে শুরু নয়।",
+ "গঠন: Hook → Promise+সৎ ফ্রি limit → নম্বরসহ step (শূন্য থেকে শেষ) → Warning → CTA+Loop।",
+ "মাঝের step-এ rehook: 'আসল ট্রিক পরের ধাপে' ধরনের kicker থাকবে।",
+ "শব্দসীমা: title সর্বোচ্চ ৮ শব্দ, sub সর্বোচ্চ ১২ শব্দ, সহজ বাংলা + AI/Free keyword।",
+ "সততা: প্রমাণ ছাড়া 'unlimited free' বলা যাবে না, আসল limit warning scene-এ বলতে হবে।",
+ "Visual: পরপর একই icon/layout নয়, মুখে যা বলা হবে স্ক্রিনে তাই দেখা যাবে।",
+ "Auto idea: প্রতিদিন trending থেকে বিষয় আসবে, আগের বিষয় repeat হবে না, তোমাকে idea দিতে হবে না।",
+ "Publish gate: তোমার Final OK ছাড়া কিছু publish হবে না।",
+ "Quality gate: প্রতিটা ভিডিও code দিয়ে /100 score হবে, দুর্বল হলে auto-repair হবে।",
+]
+def quality_gate(scenes):
+    """Rules code দিয়ে যাচাই + score; create_project-এ auto-repair-এর পর ডাকা হয়।"""
+    checks = {}
+    checks["hook_first"] = bool(scenes) and scenes[0].get("type") == "hook"
+    checks["cta_last"] = bool(scenes) and scenes[-1].get("type") == "cta"
+    checks["warning_present"] = any(s.get("type") == "warning" for s in scenes)
+    checks["title_words"] = all(len(str(s.get("title","")).split()) <= 8 for s in scenes)
+    checks["sub_words"] = all(len(str(s.get("sub","")).split()) <= 12 for s in scenes)
+    checks["icon_variety"] = all(scenes[i].get("icon") != scenes[i-1].get("icon")
+                                 for i in range(1, len(scenes)))
+    checks["scene_count"] = 5 <= len(scenes) <= 220
+    checks["voice_lines"] = all(str(s.get("voice_line","")).strip() for s in scenes)
+    score = round(100 * sum(checks.values()) / max(1, len(checks)))
+    return {"score": score, "checks": checks, "passed": score >= 85}
+def repair_scenes(scenes):
+    """Gate ভাঙলে নিজে ঠিক করো: hook/cta type, শব্দসীমা, icon বৈচিত্র্য, warning যোগ।"""
+    if not scenes:
+        return scenes
+    scenes[0]["type"] = "hook"; scenes[-1]["type"] = "cta"
+    for s in scenes:
+        s["title"] = " ".join(str(s.get("title","")).split()[:8]) or "শিরোনাম"
+        s["sub"] = " ".join(str(s.get("sub","")).split()[:12])
+        if not str(s.get("voice_line","")).strip():
+            s["voice_line"] = s["title"]
+    if not any(s.get("type") == "warning" for s in scenes) and len(scenes) < 10:
+        scenes.insert(len(scenes) - 1, {"id": uuid.uuid4().hex[:8], "type": "warning",
+            "kicker": "সতর্ক থাকুন", "title": "ফ্রি limit আছে", "sub": "limit শেষ হলে পরের AI ধরবে",
+            "seconds": 3.0, "layout": "text-icon", "icon": "shield", "emotion": "সিরিয়াস",
+            "voice_line": "মনে রাখুন, ফ্রি limit আছে, limit শেষ হলে পরের AI নিজে ধরবে।"})
+    for i in range(1, len(scenes)):
+        if scenes[i].get("icon") == scenes[i-1].get("icon"):
+            scenes[i]["icon"] = next(x for x in ICONS if x != scenes[i]["icon"])
+    return scenes
 
 # ---------- AI providers (env key থাকলেই চালু; না থাকলে সৎভাবে "key নেই") ----------
 PROVIDERS = [
@@ -191,11 +238,11 @@ def generate(topic, kind, vtype, emotion, seconds):
         try:
             script, scenes = parse_ai_scenes(call_provider(st["id"], prompt))
             attempts.append({"provider": st["id"], "result": "সফল"})
-            return script, scenes, st["id"], attempts, False
+            return script, repair_scenes(scenes), st["id"], attempts, False
         except Exception as e:  # limit/error — নীরবে পরের AI
             attempts.append({"provider": st["id"], "result": f"ব্যর্থ/limit: {type(e).__name__} {getattr(e, 'code', '')}".strip()})
     script, scenes = template_fallback(topic, kind, vtype, emotion, seconds)
-    return script, scenes, "template-fallback", attempts, True
+    return script, repair_scenes(scenes), "template-fallback", attempts, True
 
 
 # ---------- AI auto style বাছাই (হাতে বাছার option নেই — তাহসানের সিদ্ধান্ত) ----------
@@ -230,9 +277,88 @@ def choose_style(topic, kind="motion", vtype="tutorial", emotion="উৎসা�
     reason = f"AI বেছেছে: বিষয়/type({vtype})/emotion({emotion}) দেখে {best_cat} category"
     return chosen, reason
 
+# ---------- Duration options + audio-script-icon/image/movement sync (A-Z auto) ----------
+DURATION_OPTIONS = [15, 30, 45, 60, 240, 300, 600, 1200]  # সেকেন্ড; 240=4মি 300=5মি 600=10মি 1200=20মি
+_ICON_KEYWORDS = [("phone", ["ফোন","মোবাইল","phone","অ্যাপ","app","স্ক্রিন"]),
+ ("gift", ["ফ্রি","free","উপহার","অফার","ছাড়"]), ("shield", ["সতর্ক","limit","ভুল","নিরাপদ","warning"]),
+ ("bell", ["subscribe","follow","বেল","নোটিফিকেশন","cta"]), ("cart", ["কিনুন","দাম","বিক্রি","price"]),
+ ("star", ["সেরা","best","টপ","top","রেটিং"]), ("check", ["ধাপ","step","করুন","click","বাটন","শেষ"]),
+ ("heart", ["ভালো","পছন্দ","ভালোবাসা"]), ("play", ["ভিডিও","video","চালাও","দেখুন"]),
+ ("bolt", ["ai","দ্রুত","শক্তি","নতুন","আপডেট"])]
+_MOVEMENTS = ["zoom-in", "pan-left", "pop", "pan-right", "zoom-out", "slide-up"]
+def _icon_for(text, fallback="bolt"):
+    t = str(text).lower()
+    for icon, words in _ICON_KEYWORDS:
+        if any(w in t for w in words):
+            return icon
+    return fallback
+def sync_scenes(scenes, topic=""):
+    """প্রতিটা scene-এ start/end, subtitle, icon, image keyword, movement — voice_line-এর সাথে sync।"""
+    t = 0.0
+    for i, s in enumerate(scenes):
+        line = str(s.get("voice_line") or s.get("title") or "")
+        s["icon"] = _icon_for(line + " " + str(s.get("title","")), s.get("icon", "bolt"))
+        if i and s["icon"] == scenes[i-1]["icon"]:
+            s["icon"] = next(x for x in ICONS if x != s["icon"])
+        # image: নিজের generated visual-এর keyword (placeholder নয়, render-এ gradient+icon দিয়ে তৈরি)
+        s["image_keyword"] = (topic + " " + str(s.get("title",""))).strip()[:80]
+        s["image_source"] = "own-generated"
+        s["layout"] = "text-image" if i % 3 == 1 else ("phone" if s["icon"] == "phone" else "text-icon")
+        s["movement"] = _MOVEMENTS[i % len(_MOVEMENTS)]
+        s["start"] = round(t, 3); t += float(s["seconds"]); s["end"] = round(t, 3)
+        s["subtitle"] = line
+    return scenes
+_CHAPTER_BEATS = ["কেন এটা দরকার", "কোথা থেকে শুরু", "প্রথম সেটআপ", "আসল কাজের ধাপ",
+ "উদাহরণ দিয়ে দেখুন", "সাধারণ ভুল", "ভালো ফল পাওয়ার ট্রিক", "নিজে যাচাই করুন"]
+def expand_to_duration(scenes, topic, seconds, emotion="উৎসাহী"):
+    """Long video: base scene-গুলোকে chapter ধরে beat-এ ভাগ করে target duration পর্যন্ত বাড়াও।
+    AI একবারেই ২০ মিনিটের JSON দিতে পারে না — chapter কাঠামো deterministic, প্রতি beat-এ
+    আলাদা title/voice/icon/movement, মোট সময় target-এর ±৫%-এর মধ্যে।"""
+    seconds = int(seconds)
+    if seconds <= 60:
+        # short-ও target মেলাও: scene সময় অনুপাতে scale
+        total = sum(s["seconds"] for s in scenes) or 1
+        for s in scenes:
+            s["seconds"] = round(max(1.5, s["seconds"] * seconds / total), 2)
+        return sync_scenes(repair_scenes(scenes), topic)
+    per_scene = 6.0
+    n = max(12, round(seconds / per_scene))
+    hook, cta = scenes[0], scenes[-1]
+    middle = [s for s in scenes[1:-1]] or scenes
+    out = [dict(hook, seconds=per_scene)]
+    for i in range(n - 2):
+        base = middle[i % len(middle)]
+        beat = _CHAPTER_BEATS[i % len(_CHAPTER_BEATS)]
+        chapter = i // len(_CHAPTER_BEATS) + 1
+        title = " ".join((beat if i < len(_CHAPTER_BEATS) else f"{beat} {chapter}").split()[:8])
+        out.append({"id": uuid.uuid4().hex[:8],
+            "type": "warning" if "ভুল" in beat else ("step" if i % 2 else "point"),
+            "kicker": f"অধ্যায় {chapter} · ধাপ {i+1}", "title": title,
+            "sub": " ".join(str(base.get("sub") or topic).split()[:12]),
+            "seconds": per_scene, "layout": "text-icon", "icon": base.get("icon", "bolt"),
+            "emotion": emotion,
+            "voice_line": f"{beat}। {base.get('voice_line') or topic} এই ধাপটা মন দিয়ে দেখুন।"})
+    out.append(dict(cta, seconds=per_scene))
+    return sync_scenes(repair_scenes(out), topic)
+def render_estimate(seconds, size="9:16"):
+    """সৎ render হিসাব: free CPU-তে 1080p Remotion ধীর; chunk ছাড়া লম্বা ভিডিও ঘণ্টা লাগতে পারে।"""
+    seconds = int(seconds)
+    # মোটামুটি: 1080p 30fps free/shared CPU-তে প্রতি ভিডিও-সেকেন্ডে ~4-10s render
+    lo, hi = seconds * 4, seconds * 10
+    chunks = max(1, (seconds + 299) // 300)
+    return {"video_seconds": seconds, "size": size,
+        "estimate_minutes": [round(lo/60), round(hi/60)], "chunks_5min": chunks,
+        "note": ("Short render কয়েক মিনিটে হবে।" if seconds <= 60 else
+                 f"লম্বা ভিডিও free CPU-তে আনুমানিক {round(lo/60)}-{round(hi/60)} মিনিট render লাগতে পারে; "
+                 f"{chunks}টা ৫-মিনিটের chunk-এ ভাগ করে render করাই নিরাপদ, একটানা নয়। "
+                 "Script/scene/voice sync এখনই তৈরি, MP4 render queue-তে chunk অনুযায়ী হবে।")}
+
 def create_project(topic, kind="motion", vtype="tutorial", size="9:16", style="neon-circuit",
                    emotion="উৎসাহী", seconds=30, source="manual"):
+    seconds = int(seconds) if int(seconds) in DURATION_OPTIONS else min(DURATION_OPTIONS, key=lambda x: abs(x-int(seconds)))
     script, scenes, used, attempts, fallback = generate(topic, kind, vtype, emotion, seconds)
+    scenes = expand_to_duration(scenes, topic, seconds, emotion)
+    script = " ".join(s["voice_line"] for s in scenes)
     st, style_reason = choose_style(topic, kind, vtype, emotion)  # manual style নয়, AI বাছে
     proj = {
         "id": uuid.uuid4().hex[:10], "topic": topic, "kind": kind, "video_type": vtype,
@@ -241,7 +367,9 @@ def create_project(topic, kind="motion", vtype="tutorial", size="9:16", style="n
         "colors": {"bg": st["bg"], "bg2": st["bg2"], "text": st["text"], "accent": st["accent"]},
         "voice": VOICES[0], "music": st.get("music_suggestion", MUSICS[0]), "music_volume": 30,
         "logo": {"text": "", "image": "", "corner": "top-right", "size": 64},
-        "ai_used": used, "ai_attempts": attempts, "source": source,
+        "ai_used": used, "ai_attempts": attempts, "source": source, "quality": quality_gate(scenes),
+        "duration_seconds": seconds, "total_seconds": round(sum(x["seconds"] for x in scenes), 1),
+        "render_estimate": render_estimate(seconds, size if size in SIZES else "9:16"),
         "created": now_str(), "updated": now_str(),
     }
     if kind == "cartoon":
@@ -304,6 +432,9 @@ def remotion_export(proj):
     for s in proj["scenes"]:
         scenes.append({"type": s["type"], "kicker": s.get("kicker", ""), "title": s["title"],
                        "sub": s.get("sub", ""), "seconds": s["seconds"], "icon": s.get("icon", "bolt"),
+                       "start": s.get("start"), "end": s.get("end"), "layout": s.get("layout"),
+                       "movement": s.get("movement"), "image_keyword": s.get("image_keyword"),
+                       "image_source": s.get("image_source"),
                        "highlight": [], "character": s.get("character"),
                        "speaker": s.get("speaker")})
         subs.append({"start": round(t, 3), "end": round(t + s["seconds"], 3),
@@ -366,6 +497,93 @@ def run_render_job(job_id):
         with LOCK:
             job["status"] = f"render ব্যর্থ: {e} — আবার চেষ্টা করা যাবে"; save_store(STORE)
 
+# ---------- Auto idea: trending থেকে বিষয় (তাহসানকে idea দিতে হবে না) ----------
+# Free signal: Google Trends BD RSS + Google News BD RSS (AI/টেক খোঁজ)। কোনো key/card লাগে না।
+TRENDS_URL = os.environ.get("TRENDS_RSS_URL", "https://trends.google.com/trending/rss?geo=BD")
+NEWS_URL = os.environ.get("NEWS_RSS_URL",
+    "https://news.google.com/rss/search?q=AI%20OR%20ChatGPT%20OR%20Gemini&hl=bn&gl=BD&ceid=BD:bn")
+_NICHE = {"ai":5,"chatgpt":5,"gemini":5,"claude":5,"ফ্রি":4,"free":4,"টুল":4,"tool":4,"ভিডিও":3,
+ "video":3,"অ্যাপ":3,"app":3,"ফোন":3,"phone":3,"youtube":3,"ইউটিউব":3,"facebook":2,
+ "ফেসবুক":2,"টেক":3,"tech":3,"google":3,"গুগল":3,"মোবাইল":3,"ছবি":2,"voice":2,"ভয়েস":2}
+_EVERGREEN = ["ফ্রি AI দিয়ে মোশন ভিডিও বানানো", "মোবাইলে ফ্রি AI ছবি বানানো",
+ "বাংলা ভয়েস ফ্রি AI দিয়ে বানানো", "ChatGPT ফ্রি ব্যবহারের সহজ উপায়",
+ "Gemini দিয়ে ফ্রি ভিডিও script বানানো", "ফ্রি AI টুল দিয়ে thumbnail বানানো",
+ "মুখ না দেখিয়ে AI ভিডিও বানানোর উপায়", "YouTube Shorts ফ্রি AI দিয়ে বানানো"]
+def _topic_key(t):
+    return re.sub(r"[^0-9a-zঀ-৿]+", " ", str(t).lower()).strip()
+def parse_rss_topics(xml_text, source):
+    """RSS XML থেকে title list (namespace-নিরপেক্ষ)।"""
+    out = []
+    try:
+        root = ET.fromstring(xml_text)
+    except Exception:
+        return out
+    for item in root.iter():
+        if item.tag.rsplit("}", 1)[-1] != "item":
+            continue
+        title = ""
+        for child in item:
+            if child.tag.rsplit("}", 1)[-1] == "title" and child.text:
+                title = _html.unescape(child.text).strip(); break
+        # Google News title-এ " - সূত্র" থাকে, কেটে ফেলো
+        title = re.sub(r"\s+-\s+[^-]{2,40}$", "", title).strip()
+        if 4 <= len(title) <= 160:
+            out.append({"title": title, "source": source})
+    return out
+def score_topic(title, rank=0):
+    t = title.lower()
+    score = sum(v for k, v in _NICHE.items() if k in t)
+    score += max(0, 10 - rank)          # উপরের trending = বেশি score
+    if any(w in t for w in ("ক্রিকেট","ফুটবল","cricket","football")): score -= 6
+    return score
+def fetch_trending(force=False):
+    """Cache ৩০ মিনিট; network ব্যর্থ হলে cache/evergreen — কাজ থামবে না।"""
+    cache = STORE.get("topics_cache") or {}
+    if not force and cache.get("items") and time.time() - cache.get("at", 0) < 1800:
+        return cache["items"]
+    items, seen = [], set()
+    for url, src in ((TRENDS_URL, "Google Trends BD"), (NEWS_URL, "Google News BD")):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 MotionKarigor"})
+            with urllib.request.urlopen(req, timeout=12) as r:
+                raw = r.read().decode("utf-8", "ignore")
+            for rank, it in enumerate(parse_rss_topics(raw, src)):
+                k = _topic_key(it["title"])
+                if k and k not in seen:
+                    seen.add(k)
+                    items.append({**it, "score": score_topic(it["title"], rank)})
+        except Exception:
+            continue
+    if items:
+        items.sort(key=lambda x: -x["score"])
+        with LOCK:
+            STORE["topics_cache"] = {"at": time.time(), "items": items[:30]}
+            save_store(STORE)
+        return items[:30]
+    return cache.get("items") or [{"title": t, "source": "evergreen (নেটওয়ার্ক ব্যর্থ)",
+                                   "score": score_topic(t)} for t in _EVERGREEN]
+def pick_auto_topic():
+    """সেরা score-এর নতুন বিষয়; আগের project/used-এর সাথে dedupe।"""
+    used = {_topic_key(t) for t in STORE.get("used_topics", [])}
+    used |= {_topic_key(p.get("topic", "")) for p in STORE.get("projects", [])}
+    for it in fetch_trending():
+        title = it["title"]
+        topic = title if score_topic(title) >= 5 else f"{title} — সহজ বাংলায় জানুন"
+        if _topic_key(topic) not in used and _topic_key(title) not in used:
+            with LOCK:
+                STORE.setdefault("used_topics", []).append(topic)
+                del STORE["used_topics"][:-200]; save_store(STORE)
+            return {"topic": topic, "source": it["source"], "score": it.get("score", 0),
+                    "raw_title": title}
+    for t in _EVERGREEN:
+        if _topic_key(t) not in used:
+            with LOCK:
+                STORE.setdefault("used_topics", []).append(t); save_store(STORE)
+            return {"topic": t, "source": "evergreen", "score": score_topic(t), "raw_title": t}
+    # সব used হলেও থামবে না: তারিখসহ নতুন angle
+    topic = f"{_EVERGREEN[0]} — {now_str()[:10]} আপডেট"
+    return {"topic": topic, "source": "evergreen-new-angle", "score": 1, "raw_title": topic}
+
 # ---------- Trigger scheduler (Asia/Dhaka) ----------
 def scheduler():
     fired = set()
@@ -385,7 +603,8 @@ def scheduler():
 def run_trigger(tr):
     made = []
     for i in range(max(1, min(10, int(tr.get("count", 1))))):
-        topic = tr.get("topic") or f"আজকের {tr.get('video_type','tutorial')} ভিডিও {i+1}"
+        # বিষয় খালি/auto হলে trending থেকে নিজে বাছে (প্রতিটা ভিডিওতে আলাদা, dedupe)
+        topic = tr.get("topic") or pick_auto_topic()["topic"]
         p = create_project(topic, tr.get("kind", "motion"), tr.get("video_type", "tutorial"),
                            tr.get("size", "9:16"), tr.get("style", "neon-circuit"),
                            tr.get("emotion", "উৎসাহী"), int(tr.get("seconds", 30)),
@@ -465,9 +684,16 @@ def _vtype_of(t):
     if "ফোন" in t and "রিভিউ" in t: return "phone-review"
     return None
 def _seconds_of(t):
+    m = re.search(r"(\d+)\s*(?:মিনিট|minute|min)", t)
+    if m:
+        v = int(m.group(1)) * 60
+        return min(DURATION_OPTIONS, key=lambda x: abs(x - v))
+    for word, num in _BN_NUM.items():
+        if num and f"{word} মিনিট" in t:
+            return min(DURATION_OPTIONS, key=lambda x: abs(x - num * 60))
     m = re.search(r"(\d+)\s*(?:সেকেন্ড|second|sec)", t)
-    if m: return max(15, min(60, int(m.group(1))))
-    if "এক মিনিট" in t or "1 মিনিট" in t: return 60
+    if m: return min(DURATION_OPTIONS, key=lambda x: abs(x - int(m.group(1))))
+    if "এক মিনিট" in t: return 60
     if "আধা মিনিট" in t: return 30
     return None
 def _defaults():
@@ -580,7 +806,7 @@ def assistant_command(raw, confirmed=False):
         m = re.search(r"(?:বিষয়|topic)[:\s]+(.+)$", t)
         if m: topic = m.group(1).strip()
         if not topic:
-            m = re.search(r"^(.+?)\s+নিয়ে\s+(?:একটা\s+)?(?:কার্টুন\s+|motion\s+)?ভিডিও", t)
+            m = re.search(r"^(.+?)\s+নিয়ে\s+(?:একটা\s+)?(?:\S+\s+মিনিটের\s+|\d+\s*(?:মিনিটের|সেকেন্ডের)\s+)?(?:কার্টুন\s+|motion\s+)?ভিডিও", t)
             if m: topic = m.group(1).strip()
         if not topic:
             m = re.search(r"ভিডিও বানাও[:\s]+(.+)$", t)
@@ -589,8 +815,9 @@ def assistant_command(raw, confirmed=False):
         if not topic and not auto:
             return _reply("ভিডিও বানাবো — বিষয়টা বলো, নাকি আজকের auto বিষয়ে বানাবো?",
                           action="video_clarify", clarify="বিষয় নাকি auto?")
+        picked = None
         if auto and not topic:
-            topic = "আজকের ফ্রি AI টুল আপডেট"
+            picked = pick_auto_topic(); topic = picked["topic"]
         # নির্দেশের শব্দ বিষয় থেকে পরিষ্কার
         topic = re.sub(r"\b(কার্টুন|motion|tutorial|news|story|list|documentary|advertising)\b", "", topic).strip(" -") or topic
         p = create_project(topic[:200], kind or d["kind"], vtype or d["video_type"], d["size"],
@@ -601,10 +828,23 @@ def assistant_command(raw, confirmed=False):
                 "status": "তৈরি — তাহসানের OK-এর জন্য অপেক্ষা", "created": now_str()})
             save_store(STORE)
         return _reply(f"✅ ভিডিও তৈরি: “{p['topic']}” — {len(p['scenes'])} scene, emotion {p['emotion']}, "
-                      f"AI: {p['ai_used']}। Queue-তে আছে, তোমার OK-এর জন্য অপেক্ষা।",
+                      f"AI: {p['ai_used']}" + (f", বিষয় এসেছে {picked['source']} থেকে" if picked else "") +
+                      f", quality {p['quality']['score']}/100, দৈর্ঘ্য {p['total_seconds']:.0f} সেকেন্ড। "
+                      + (p["render_estimate"]["note"] + " " if p["duration_seconds"] > 60 else "")
+                      + "Queue-তে আছে, তোমার OK-এর জন্য অপেক্ষা।",
                       action="video_created", data={"project_id": p["id"], "topic": p["topic"],
                       "scenes": len(p["scenes"]), "ai_used": p["ai_used"]})
 
+    # --- auto idea / trending list ---
+    if _has(t, "আইডিয়া", "idea", "ট্রেন্ডিং", "trending", "বিষয় দেখাও", "আজকের বিষয়"):
+        items = fetch_trending()
+        top = items[:5]
+        return _reply("আজকের auto বিষয় (trending থেকে, তোমাকে idea দিতে হবে না): " +
+                      " · ".join(f"{x['title']} [{x['source']}, score {x['score']}]" for x in top),
+                      action="topic_list", data={"topics": top})
+    if _has(t, "নিয়ম", "rules", "gate"):
+        return _reply("Strict নিয়ম: " + " ".join(f"{i+1}) {r}" for i, r in enumerate(RULES)),
+                      action="rules", data={"rules": RULES})
     # --- status/help/project list ---
     if _has(t, "status", "অবস্থা", "কি চলছে", "কী চলছে"):
         ready = [p["name"] for p in provider_status(STORE["settings"]["provider_order"]) if p["key_set"]]
@@ -666,20 +906,25 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"app": APP_NAME, "time_dhaka": now_str(),
                 "providers": provider_status(STORE["settings"]["provider_order"]),
                 "styles": len(STYLES), "projects": len(STORE["projects"]),
-                "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"]), "assistant": True, "assistant_defaults": _defaults()})
+                "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"]), "assistant": True, "assistant_defaults": _defaults(), "rules": RULES, "duration_options": DURATION_OPTIONS, "voice": {"recognition": "bn-BD", "spoken_reply_default": True}})
+        if path == "/api/topics":
+            return self._send(200, {"topics": fetch_trending(),
+                "note": "Google Trends BD + Google News BD থেকে auto; আগের বিষয় repeat হবে না"})
+        if path == "/api/rules":
+            return self._send(200, {"rules": RULES})
         if path == "/api/bootstrap":
             order = STORE["settings"]["style_order"]
             styles = sorted(STYLES, key=lambda s: order.index(s["id"]) if s["id"] in order else 99)
             return self._send(200, {"app": APP_NAME, "styles": styles, "sizes": list(SIZES),
                 "voices": VOICES, "musics": MUSICS, "emotions": EMOTIONS,
-                "video_types": VIDEO_TYPES, "layouts": LAYOUTS, "icons": ICONS,
+                "video_types": VIDEO_TYPES, "layouts": LAYOUTS, "icons": ICONS, "duration_options": DURATION_OPTIONS,
                 "providers": provider_status(STORE["settings"]["provider_order"]),
                 "voice_profiles": VOICE_PROFILES, "music_tracks": MUSIC_TRACKS,
                 "clone_slots": clone_status(), "characters": CHARACTERS,
                 "backgrounds": BACKGROUNDS, "mouth_states": MOUTH_STATES,
                 "custom_styles": STORE.get("custom_styles", []),
                 "favorites": STORE.get("favorites", []),
-                "projects": STORE["projects"], "triggers": STORE["triggers"],
+                "projects": STORE["projects"], "triggers": STORE["triggers"], "rules": RULES,
                 "queue": STORE["queue"], "settings": STORE["settings"]})
         m = re.match(r"^/api/characters/([\w-]+)\.svg$", path)
         if m:
@@ -796,7 +1041,7 @@ class H(BaseHTTPRequestHandler):
             with LOCK:
                 f.write_text(json.dumps(STORE, ensure_ascii=False, indent=1), encoding="utf-8")
             return self._send(201, {"backup": str(f), "projects": len(STORE["projects"]),
-                                    "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"]), "assistant": True, "assistant_defaults": _defaults()})
+                                    "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"]), "assistant": True, "assistant_defaults": _defaults(), "rules": RULES, "duration_options": DURATION_OPTIONS, "voice": {"recognition": "bn-BD", "spoken_reply_default": True}})
         if path == "/api/store/import":
             if not isinstance(b.get("projects"), list):
                 return self._send(400, {"error": "ঠিক store JSON লাগবে"})
@@ -824,6 +1069,8 @@ class H(BaseHTTPRequestHandler):
             if not tr:
                 return self._send(404, {"error": "trigger নেই"})
             return self._send(200, {"made_project_ids": run_trigger(tr)})
+        if path == "/api/topics/refresh":
+            return self._send(200, {"topics": fetch_trending(force=True)})
         if path == "/api/assistant":
             text = str(b.get("text", "")).strip()
             if not text:

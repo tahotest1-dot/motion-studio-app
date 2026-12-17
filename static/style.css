@@ -72,3 +72,17 @@ button.mic.listening{background:#c62828;color:#fff}
 .quick button{font-size:18px;padding:16px 10px;font-weight:700}
 .speak-row{display:flex;gap:8px;align-items:center;font-size:16px}
 .speak-row input{width:auto}
+button.mic-big{width:100%;font-size:24px;font-weight:800;padding:22px;border-radius:18px;background:#ffb300;color:#201400;border:none;margin-top:10px}
+button.mic-big.listening{background:#c62828;color:#fff}
+.voice-status{font-size:17px;color:#7dffa9;min-height:24px;margin:8px 0}
+.chrome-link{display:grid;place-items:center;padding:12px 16px;border-radius:12px;border:1px solid #35548c;background:#1a2c4f;color:#fff;font-size:16px;text-decoration:none}
+.rules-list{font-size:16px;line-height:1.6;padding-left:22px}
+.preview[data-movement="zoom-in"] .pv-title{animation:zoomin .8s ease}
+.preview[data-movement="zoom-out"] .pv-title{animation:zoomout .8s ease}
+.preview[data-movement="pan-left"] .pv-icon{animation:panl .8s ease}
+.preview[data-movement="pan-right"] .pv-icon{animation:panr .8s ease}
+.preview[data-movement="slide-up"] .pv-sub{animation:slide .6s ease}
+@keyframes zoomin{from{transform:scale(.8)}to{transform:scale(1.05)}}
+@keyframes zoomout{from{transform:scale(1.15)}to{transform:scale(1)}}
+@keyframes panl{from{transform:translateX(30px)}to{transform:none}}
+@keyframes panr{from{transform:translateX(-30px)}to{transform:none}}

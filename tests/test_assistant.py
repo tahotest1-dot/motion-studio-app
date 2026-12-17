@@ -75,7 +75,7 @@ def main():
               and html.index("assistant") < html.index('data-section="new"') and "micBtn" in html)
         check("voice bn-BD recognition+synthesis+fallback",
               "SpeechRecognition" in js and 'rec.lang="bn-BD"' in js
-              and "speechSynthesis" in js and "লিখে বললেই হবে" in js)
+              and "speechSynthesis" in js and "লিখেও বলা যাবে" in js)
         print(f"\n{sum(results)}/{len(results)} pass")
         return 0 if all(results) else 1
     finally:

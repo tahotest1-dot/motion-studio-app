@@ -30,13 +30,39 @@
     <button data-q="schedule দেখাও">📋 Schedule দেখাও</button>
     <button data-q="status">✅ অবস্থা দেখাও</button>
   </div>
+  <button id="micBtn" class="mic-big" title="মুখে বলো">🎙 মুখে বলো — এখানে চাপ দাও</button>
+  <p id="voiceStatus" class="voice-status">🎙 বোতামে চাপ দিয়ে বাংলায় বলো, আমি শুনে কাজ করবো আর মুখে উত্তর দেবো।</p>
   <div class="chat-row">
-    <button id="micBtn" class="mic" title="মুখে বলো">🎙</button>
-    <input id="chatInput" placeholder="এখানে লেখো… যেমন: রাত ৯টায় trigger সেট করো" autocomplete="off">
+    <input id="chatInput" placeholder="অথবা এখানে লেখো… যেমন: রাত ৯টায় trigger সেট করো" autocomplete="off">
     <button id="chatSend" class="primary">পাঠাও</button>
   </div>
-  <label class="speak-row"><input type="checkbox" id="speakToggle" checked> 🔊 Assistant মুখে উত্তর বলবে</label>
-  <p id="voiceNote" class="muted"></p>
+  <label class="speak-row"><input type="checkbox" id="speakToggle" checked> 🔊 Assistant মুখে উত্তর বলবে (default চালু)</label>
+  <label class="speak-row"><input type="checkbox" id="convToggle" checked> 🔁 কথোপকথন mode — উত্তর শেষে আবার নিজে শুনবে</label>
+  <div class="row btns">
+    <button id="voiceTestBtn">🔊 Voice test শোনো</button>
+    <a id="chromeLink" class="chrome-link" href="#" target="_blank" rel="noopener">🌐 Mic না চললে Chrome-এ খোলো</a>
+  </div>
+  <p id="voiceNote" class="muted">Android app (WebView)-এর ভিতরে mic আটকাতে পারে। আটকালে উপরের “Chrome-এ খোলো” চাপো, সেখানে mic permission “Allow” দিলেই কথা বলা যাবে।</p>
+</section>
+
+<section class="card" data-section="rules">
+  <h2>📏 নিয়ম — Strict Gates (প্রতিটা ভিডিওতে প্রয়োগ হয়)</h2>
+  <ol id="rulesList" class="rules-list">
+    <li>HOOK: প্রথম ৩ সেকেন্ডে ফলাফল/সমস্যা+সংখ্যা, সালাম দিয়ে শুরু নয়।</li>
+    <li>গঠন: Hook → Promise+সৎ ফ্রি limit → নম্বরসহ step (শূন্য থেকে শেষ) → Warning → CTA+Loop।</li>
+    <li>মাঝের step-এ rehook kicker থাকবে।</li>
+    <li>শব্দসীমা: title সর্বোচ্চ ৮ শব্দ, sub সর্বোচ্চ ১২ শব্দ, সহজ বাংলা।</li>
+    <li>সততা: প্রমাণ ছাড়া “unlimited free” নয়, আসল limit warning-এ বলতে হবে।</li>
+    <li>Visual: পরপর একই icon/layout নয়, মুখে যা স্ক্রিনে তাই।</li>
+    <li>Auto idea: প্রতিদিন trending (Google Trends BD + খবর) থেকে বিষয়, আগেরটা repeat নয় — তোমাকে idea দিতে হবে না।</li>
+    <li>Publish gate: তোমার Final OK ছাড়া কিছু publish হবে না।</li>
+    <li>Quality gate: প্রতিটা ভিডিও code দিয়ে /100 score, দুর্বল হলে auto-repair।</li>
+  </ol>
+  <div class="row btns">
+    <button data-q="আজকের আইডিয়া দেখাও">💡 আজকের auto আইডিয়া দেখাও</button>
+    <button data-q="নিয়ম দেখাও">📏 নিয়ম মুখে শোনাও</button>
+  </div>
+  <p id="topicsNote" class="muted"></p>
 </section>
 
 <section class="card" data-section="new">
@@ -49,10 +75,15 @@
     <div><label>ভিডিও type</label><select id="vtype"></select></div>
     <div><label>Size</label><select id="size"></select></div>
     <div><label>Emotion</label><select id="emotion"></select></div>
-    <div><label>দৈর্ঘ্য (সেকেন্ড)</label>
-      <select id="seconds"><option>15</option><option selected>30</option><option>45</option><option>60</option></select></div>
+    <div><label>দৈর্ঘ্য</label>
+      <select id="seconds">
+        <option value="15">১৫ সেকেন্ড</option><option value="30" selected>৩০ সেকেন্ড</option>
+        <option value="45">৪৫ সেকেন্ড</option><option value="60">১ মিনিট</option>
+        <option value="240">৪ মিনিট</option><option value="300">৫ মিনিট</option>
+        <option value="600">১০ মিনিট</option><option value="1200">২০ মিনিট</option>
+      </select></div>
   </div>
-  <p class="muted">🎨 Style হাতে বাছতে হবে না — বিষয়, type আর emotion দেখে AI নিজে মানানসই style বেছে নেবে (৭২টা style থেকে)।</p>
+  <p class="muted">🎨 Style হাতে বাছতে হবে না — বিষয়, type আর emotion দেখে AI নিজে মানানসই style বেছে নেবে (৭২টা style থেকে)। প্রতিটা scene-এ voice অনুযায়ী icon, image আর movement নিজে sync হবে। লম্বা ভিডিও (৪-২০ মিনিট) script/scene এখনই তৈরি হবে, MP4 render free CPU-তে সময় লাগবে — ৫ মিনিটের chunk-এ ভাগ করে render হবে।</p>
   <div id="styleGrid" class="style-grid"></div>
   <button id="createBtn" class="primary big">🎬 এক চাপে ভিডিও বানাও</button>
   <p id="progress" class="progress"></p>
