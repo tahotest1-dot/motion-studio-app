@@ -65,15 +65,15 @@ def call_provider(pid, prompt):
     if pid == "gemini":
         key = os.environ["GEMINI_API_KEY"]
         model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-        d = _http_json(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}",
-                       {"contents": [{"parts": [{"text": prompt}]}]}, {})
+        d = _http_json(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                       {"contents": [{"parts": [{"text": prompt}]}]}, {"x-goog-api-key": key})
         return d["candidates"][0]["content"]["parts"][0]["text"]
     if pid in ("groq", "openrouter", "zai"):
         cfg = {
             "groq": ("https://api.groq.com/openai/v1/chat/completions", "GROQ_API_KEY",
-                     os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile")),
+                     os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")),
             "openrouter": ("https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_API_KEY",
-                           os.environ.get("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free")),
+                           os.environ.get("OPENROUTER_MODEL", "openrouter/free")),
             "zai": ("https://api.z.ai/api/paas/v4/chat/completions", "ZAI_API_KEY",
                     os.environ.get("ZAI_MODEL", "glm-4.7-flash")),
         }[pid]
