@@ -1,0 +1,41 @@
+name: extract
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract zip flatten
+        run: |
+          python3 - << 'PY'
+          import zipfile, os, shutil
+          z='motion-studio-app-v10.zip'
+          with zipfile.ZipFile(z) as f:
+              names=f.namelist()
+              print(names)
+              top=set(n.split('/')[0] for n in names if n.strip())
+              prefix=''
+              if len(top)==1:
+                  only=list(top)[0]
+                  if any(n.startswith(only+'/') for n in names):
+                      prefix=only+'/'
+              for n in names:
+                  if n.endswith('/'):
+                      continue
+                  rel=n[len(prefix):] if prefix and n.startswith(prefix) else n
+                  if not rel or rel.startswith('../'):
+                      continue
+                  os.makedirs(os.path.dirname(rel) or '.', exist_ok=True)
+                  with f.open(n) as src, open(rel,'wb') as dst:
+                      shutil.copyfileobj(src,dst)
+          os.remove(z)
+          PY
+          rm -rf .github
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -m 'Deploy Motion Studio v10' || echo 'no changes'
+          git push
