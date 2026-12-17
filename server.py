@@ -64,7 +64,7 @@ def call_provider(pid, prompt):
     """একটা provider ডাকো; সফল হলে text, ব্যর্থ/limit হলে exception (rotation পরেরটায় যাবে)।"""
     if pid == "gemini":
         key = os.environ["GEMINI_API_KEY"]
-        model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+        model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
         d = _http_json(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}",
                        {"contents": [{"parts": [{"text": prompt}]}]}, {})
         return d["candidates"][0]["content"]["parts"][0]["text"]
@@ -91,11 +91,19 @@ def call_provider(pid, prompt):
 
 AI_PROMPT = """তুমি বাংলা motion-graphics ভিডিওর script+scene লেখক। বিষয়: {topic}
 ধরন: {kind} ({vtype}), emotion: {emotion}, দৈর্ঘ্য প্রায় {seconds} সেকেন্ড।
-নিয়ম: সহজ বাংলা, বন্ধুসুলভ আসল মানুষের tone, প্রথম scene-এ শক্ত hook, শেষে CTA,
-beginner-এর জন্য A-to-Z, যুক্তাক্ষর ঠিক, দাম/limit-এর দাবি প্রমাণ ছাড়া নিশ্চিত করে বলবে না।
+STRICT GATES (একটা ভাঙলে নিজে rewrite করে তারপর উত্তর):
+1) HOOK প্রথম 3 সেকেন্ডে ফলাফল/সমস্যা+সংখ্যা/Free শব্দ, সালাম/"আজকে আমরা" নিষেধ।
+2) গঠন: hook -> promise+সৎ ফ্রি limit -> নম্বরসহ step (শূন্য থেকে শেষ: টুল কোথায়,
+কোন বাটনে click, বাংলা ভয়েস কোথা থেকে, export কীভাবে) -> warning (আসল limit,
+প্রমাণ ছাড়া "unlimited" নিষেধ) -> CTA (Subscribe/Follow+Save), শেষ লাইন hook-এ loop।
+3) মাঝের step-এ rehook kicker ("আসল ট্রিক পরের ধাপে")।
+4) title সর্বোচ্চ 8 শব্দ, sub 12, সহজ বাংলা+AI/Free keyword, যুক্তাক্ষর ঠিক,
+রোবোটিক লাইন নিষেধ, এক scene-এ এক idea।
+5) Visual বৈচিত্র্য: পরপর একই icon/layout নয়, মুখে যা স্ক্রিনে তাই।
+6) নিজে score করো /100, 90-এর নিচে হলে দুর্বল scene আগে ঠিক করো।
 শুধু JSON দাও, অন্য কিছু নয়:
-{{"script":"পুরো voiceover লেখা","scenes":[{{"type":"hook|point|cta","kicker":"ছোট উপরের লেখা","title":"বড় লেখা","sub":"নিচের লেখা","seconds":3.5,"layout":"text-icon","icon":"bolt","emotion":"উৎসাহী","voice_line":"এই scene-এ যা বলা হবে"}}]}}
-৫-৭টা scene দাও।"""
+{{"script":"পুরো voiceover লেখা","scenes":[{{"type":"hook|point|step|warning|cta","kicker":"ছোট উপরের লেখা","title":"বড় লেখা","sub":"নিচের লেখা","seconds":3.5,"layout":"text-icon","icon":"bolt","emotion":"উৎসাহী","voice_line":"এই scene-এ যা বলা হবে"}}]}}
+৬-৯টা scene দাও।"""
 
 def parse_ai_scenes(text):
     m = re.search(r"\{.*\}", text, re.S)
@@ -109,7 +117,7 @@ def parse_ai_scenes(text):
     for s in scenes[:10]:
         clean.append({
             "id": uuid.uuid4().hex[:8],
-            "type": s.get("type") if s.get("type") in ("hook", "point", "cta") else "point",
+            "type": s.get("type") if s.get("type") in ("hook", "point", "step", "warning", "cta") else "point",
             "kicker": str(s.get("kicker", ""))[:60],
             "title": str(s.get("title", ""))[:90] or "শিরোনাম",
             "sub": str(s.get("sub", ""))[:140],
@@ -119,6 +127,11 @@ def parse_ai_scenes(text):
             "emotion": str(s.get("emotion", "বন্ধুসুলভ"))[:30],
             "voice_line": str(s.get("voice_line", s.get("title", "")))[:300],
         })
+    for i in range(1, len(clean)):  # পরপর একই icon/layout নয়
+        if clean[i]["icon"] == clean[i-1]["icon"]:
+            clean[i]["icon"] = next(x for x in ICONS if x != clean[i]["icon"])
+        if clean[i]["layout"] == clean[i-1]["layout"]:
+            clean[i]["layout"] = next(x for x in LAYOUTS if x != clean[i]["layout"])
     return str(d.get("script", ""))[:4000], clean
 
 def template_fallback(topic, kind, vtype, emotion, seconds):

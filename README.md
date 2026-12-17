@@ -56,7 +56,8 @@ python3 tests/test_phase234.py  # 24টা test (renderসহ, সময় ল�
 - `proof/cartoon-frame.png` — ওই MP4-এর frame, character+মুখ+বাংলা লেখা দেখা যায়
 
 ## এখনো বাকি (সৎ তালিকা)
-- Deploy হয়নি — permission অনুযায়ী নতুন repo + Render free service + env key বসানো বাকি
+- Deploy হয়েছে: https://tahsan-motion-studio.onrender.com (2026-12-17 যাচাই, Gemini key চালু; Groq/OpenRouter key এই service-এ এখনো বসানো হয়নি)
+- Android APK: `../Motion-Studio.apk` (com.tahsan.motionstudio, label "মোশন কারিগর", live URL খোলে, apksigner+aapt যাচাই pass)
 - আসল AI key দিয়ে live script/TTS test (key env-এ বসলে); clone sample ৫টা বাকি
 - সব size-এ MP4 render test, 60fps/quality option, thumbnail export বাকি
 - Drive স্থায়ী storage, অ্যাপের final নাম, তাহসানের ফোনে দেখে OK বাকি
