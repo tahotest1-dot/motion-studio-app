@@ -116,6 +116,7 @@
         </div>
         <div class="row">
           <div><label>Voice</label><select id="edVoice"></select></div>
+          <div><label>Voice style</label><select id="edVoiceStyle"></select></div>
           <div><label>Music</label><select id="edMusic"></select></div>
           <div><label>Music volume</label><input type="range" id="edMusicVol" min="0" max="100"></div>
         </div>
@@ -140,6 +141,7 @@
           <label>বড় লেখা</label><input id="scTitle">
           <label>নিচের লেখা</label><input id="scSub">
           <label>Voice-এ যা বলা হবে</label><input id="scVoice">
+          <p id="scDirection" class="muted"></p>
           <div class="row">
             <div><label>Layout</label><select id="scLayout"></select></div>
             <div><label>Icon</label><select id="scIcon"></select></div>
@@ -213,6 +215,7 @@
     <li>Auto idea: প্রতিদিন trending (Google Trends BD + খবর) থেকে বিষয়, আগেরটা repeat নয় — তোমাকে idea দিতে হবে না।</li>
     <li>Publish gate: তোমার Final OK ছাড়া কিছু publish হবে না।</li>
     <li>Quality gate: প্রতিটা ভিডিও code দিয়ে /100 score, দুর্বল হলে auto-repair।</li>
+    <li>Voice direction: প্রতি scene-এ emotion, style, গতি, বিরতি, জোর আর সঠিক উচ্চারণ — clone হলে emotion অনুযায়ী reference, না হলে একই direction অন্য voice-এ।</li>
   </ol>
   <div class="row btns">
     <button data-q="আজকের আইডিয়া দেখাও">💡 আজকের auto আইডিয়া দেখাও</button>
@@ -221,10 +224,19 @@
   <p id="topicsNote" class="muted"></p>
 </section>
 <section class="card" data-section="voice">
-  <h2>Voice, Music ও Cartoon</h2>
-  <div id="voiceInfo" class="muted"></div>
-  <h3>আমার clone voice sample (৫টা emotion)</h3>
+  <h2>🎙 আমার clone voice</h2>
+  <p id="cloneStatus" class="muted">অবস্থা দেখছি…</p>
+  <label class="file-btn big">🎙 একটা বড় sample দাও (২-৩ মিনিট)
+    <input type="file" id="masterSample" accept="audio/*" hidden></label>
+  <p class="muted">শান্ত ঘরে, ফ্যান বন্ধ, ফোন মুখ থেকে ১৫-২০ সেমি দূরে। প্রতিটা অংশের মাঝে ২ সেকেন্ড চুপ থাকো — তাহলেই ৮টা emotion নিজে ভাগ হবে। উচ্চারণ নিখুঁত না হলেও চলবে, sample থেকে শুধু গলার রং নেওয়া হয়।</p>
+  <details><summary>📖 পড়ার script (এই ৮ অংশ একটানা পড়ো)</summary>
+    <ol id="sampleScript" class="rules-list"></ol></details>
   <div id="cloneList"></div>
+  <details><summary>আলাদা করে একটা emotion বদলাও / sample মুছো</summary>
+    <div id="cloneReplace"></div>
+    <button id="cloneDelete" class="danger">🗑 Sample মুছে ফেলো</button></details>
+  <h3>Voice profile</h3>
+  <div id="voiceInfo" class="muted"></div>
   <h3>Music library (নিজের তৈরি, copyright-free)</h3>
   <div id="musicList"></div>
   <h3>Cartoon চরিত্র</h3>

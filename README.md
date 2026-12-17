@@ -61,3 +61,14 @@ python3 tests/test_phase234.py  # 24টা test (renderসহ, সময় ল�
 - আসল AI key দিয়ে live script/TTS test (key env-এ বসলে); clone sample ৫টা বাকি
 - সব size-এ MP4 render test, 60fps/quality option, thumbnail export বাকি
 - Drive স্থায়ী storage, অ্যাপের final নাম, তাহসানের ফোনে দেখে OK বাকি
+
+## v9 — Voice Direction System
+- একটা বড় ২-৩ মিনিটের sample (Settings) → ৮টা emotion/style reference auto-split
+  (`voice_direction.py`, পড়ার script app-এর ভিতরে, sample বিশ্লেষণ+warningসহ)
+- প্রতি scene-এ direction: emotion, delivery style (voiceover/podcast/documentary/
+  storyteller/news/tutorial/cartoon), গতি/pitch/বিরতি/জোর/উচ্চারণ respelling,
+  clean+director script, generation sheet
+- Clone hook env: `CLONE_TTS_URL`, ঐচ্ছিক `CLONE_TTS_TOKEN`, `CLONE_FULL=1` হলে সব scene।
+  Engine যুক্ত না থাকলে status-এ সৎভাবে বলা হয় এবং directed Gemini/Google fallback চলে —
+  sample থাকলেই clone চালু দাবি করা হয় না। বিস্তারিত: `VOICE-CHECKLIST.md`
+- Test: `python3 tests/test_v9_voice_direction.py` — 30/30

@@ -58,13 +58,13 @@ VOICE_PROFILES = [
  {"id":"bn-friendly","name":"বাংলা বন্ধুসুলভ (Gemini/Google free)","route":"gemini-tts-or-google-free","pitch":1.0,"rate":1.0,"gender":"neutral"},
  {"id":"bn-news","name":"বাংলা সংবাদ ধাঁচ","route":"gemini-tts-or-google-free","pitch":0.92,"rate":0.95,"gender":"male"},
  {"id":"bn-female","name":"বাংলা মহিলা কণ্ঠ","route":"gemini-tts-or-google-free","pitch":1.18,"rate":1.0,"gender":"female"},
- {"id":"bn-clone","name":"আমার clone voice (সীমিত)","route":"clone-sample-library","pitch":1.0,"rate":1.0,"gender":"owner",
-  "note":"৫টা emotion sample এলে চালু; hook+CTA-তে clone, বাকি fallback"},
+ {"id":"bn-clone","name":"আমার clone voice","route":"clone-hook","pitch":1.0,"rate":1.0,"gender":"owner",
+  "note":"এক বড় ২-৩ মিনিটের sample থেকে ৮টা emotion reference; clone engine যুক্ত থাকলে hook+CTA-তে clone আগে, না থাকলে সৎভাবে directed Gemini/Google fallback"},
  {"id":"char-1","name":"কার্টুন চরিত্র ১","route":"tts-pitch-shift","pitch":1.25,"rate":1.05,"gender":"character"},
  {"id":"char-2","name":"কার্টুন চরিত্র ২","route":"tts-pitch-shift","pitch":0.8,"rate":0.95,"gender":"character"},
 ]
 VOICES = [v["name"] for v in VOICE_PROFILES]
-CLONE_SLOTS = ["উৎসাহী hook","বন্ধুসুলভ স্বাভাবিক","অবাক/প্রশ্ন","সিরিয়াস সতর্ক","হাসিখুশি CTA"]
+CLONE_SLOTS = ["উৎসাহী hook","বন্ধুসুলভ স্বাভাবিক","অবাক/প্রশ্ন","সিরিয়াস সতর্ক","হাসিখুশি CTA","ডকুমেন্টারি গভীর","পডকাস্ট আড্ডা","গল্প/সংবাদ উপস্থাপক"]  # voice_direction.SAMPLE_SECTIONS-এর সাথে মিলিয়ে
 EMOTION_TONE = {"উৎসাহী":{"rate":1.08,"pitch":1.06},"বন্ধুসুলভ":{"rate":1.0,"pitch":1.0},
  "অবাক":{"rate":0.96,"pitch":1.14},"সিরিয়াস":{"rate":0.92,"pitch":0.9},"হাসিখুশি CTA":{"rate":1.05,"pitch":1.1}}
 

@@ -161,7 +161,9 @@ let saveTimer=null;
 function save(){
   if(!cur) return;
   clearTimeout(saveTimer);
-  saveTimer=setTimeout(async()=>{ try{ await api(`/api/projects/${cur.id}`,"PUT",cur); }catch(e){} },350);
+  saveTimer=setTimeout(async()=>{ try{ const out=await api(`/api/projects/${cur.id}`,"PUT",cur);
+      if(out&&out.scenes){ cur.scenes=out.scenes; cur.voice_direction=out.voice_direction;
+        cur.script=out.script; renderEditor(); } }catch(e){} },350);
 }
 function changed(){ snapshot(); renderEditor(); save(); }
 function openProject(p, scroll){
@@ -169,6 +171,8 @@ function openProject(p, scroll){
   $("editorEmpty").hidden=true; $("editorBody").hidden=false;
   fillSelect($("edSize"),D.sizes,cur.size);
   fillSelect($("edVoice"),D.voices,cur.voice);
+  $("edVoiceStyle").innerHTML=(D.voice_styles||[]).map(v=>
+    `<option value="${esc(v.id)}" ${v.id===(cur.voice_style||"auto")?"selected":""}>${esc(v.label)}</option>`).join("");
   fillSelect($("edMusic"),D.musics,cur.music);
   fillSelect($("scLayout"),D.layouts); fillSelect($("scIcon"),D.icons);
   fillSelect($("scEmotion"),D.emotions);
@@ -194,6 +198,10 @@ function renderEditor(){
   const s=cur.scenes[sceneIdx]; if(!s) return;
   $("scKicker").value=s.kicker||""; $("scTitle").value=s.title; $("scSub").value=s.sub||"";
   $("scVoice").value=s.voice_line||""; $("scSeconds").value=s.seconds;
+  const vd=s.voice_direction;
+  $("scDirection").textContent=vd?`🎙 ${vd.style_label} · ${vd.emotion} · গতি ${vd.rate} · বিরতি ${vd.pause_after}s`+
+    (vd.emphasis&&vd.emphasis.length?` · জোর: ${vd.emphasis.join(", ")}`:"")+
+    (vd.pronunciation&&vd.pronunciation.length?` · উচ্চারণ: ${vd.pronunciation.join(", ")}`:""):"";
   $("scLayout").value=s.layout; $("scIcon").value=s.icon; $("scEmotion").value=s.emotion;
   renderPreview(s);
   const total=cur.scenes.reduce((a,x)=>a+ +x.seconds,0);
@@ -241,6 +249,8 @@ $("edSize").onchange=e=>{snapshot();cur.size=e.target.value;renderEditor();save(
 [["cBg","bg"],["cText","text"],["cAccent","accent"]].forEach(([id,k])=>{
   $(id).oninput=e=>{cur.colors[k]=e.target.value;renderPreview(cur.scenes[sceneIdx]);save();};});
 $("edVoice").onchange=e=>{snapshot();cur.voice=e.target.value;save();toast("Voice বদলেছে");};
+$("edVoiceStyle").onchange=e=>{snapshot();cur.voice_style=e.target.value;save();
+  toast("Voice style বদলেছে — direction নতুন করে বসবে");};
 $("edMusic").onchange=e=>{snapshot();cur.music=e.target.value;save();toast("Music বদলেছে");};
 $("edMusicVol").oninput=e=>{cur.music_volume=+e.target.value;save();};
 $("logoText").oninput=e=>{cur.logo.text=e.target.value;renderPreview(cur.scenes[sceneIdx]);save();};
@@ -281,20 +291,42 @@ $("mp4Btn").onclick=()=>{ if(cur) location.href=`/api/projects/${cur.id}/mp4`; }
 
 /* ---------- voice/music/cartoon ---------- */
 function renderVoice(){
-  $("voiceInfo").innerHTML=(D.voice_profiles||[]).map(v=>
-    `<div>🎙 <b>${esc(v.name)}</b> <span class="muted">${esc(v.route)}${v.note?" · "+esc(v.note):""}</span></div>`).join("");
-  $("cloneList").innerHTML=(D.clone_slots||[]).map(c=>
-    `<div class="queue-item"><span>${c.present?"✅":"⬜"} ${esc(c.emotion)}<br><span class="muted">${esc(c.note)}</span></span>
-     <label class="file-btn">Sample দিন<input type="file" accept="audio/*" hidden data-slot="${c.slot}"></label></div>`).join("");
-  $("cloneList").querySelectorAll("input[type=file]").forEach(inp=>{
+  const c=D.clone||{};
+  $("cloneStatus").textContent=(c.engine_ready?"🟢 ":"🟡 ")+
+    `${c.slots_ready||0}/${c.slots_total||8} emotion reference তৈরি। ${c.note||""} ${c.storage_note||""}`+
+    (c.analysis?` Sample: ${c.analysis.seconds} সেকেন্ড, মান ${c.analysis.grade}`+
+      (c.analysis.warnings&&c.analysis.warnings.length?" — "+c.analysis.warnings.join("; "):""):"");
+  const guide=(c.sample_guide||{}).sections||[];
+  $("sampleScript").innerHTML=guide.map(x=>
+    `<li><b>${esc(x.label)}</b> <span class="muted">(${esc(x.instruction)})</span><br>${esc(x.text)}</li>`).join("");
+  $("cloneList").innerHTML=(D.clone_slots||[]).map(x=>
+    `<div class="queue-item"><span>${x.present?"✅":"⬜"} ${esc(x.emotion)}<br><span class="muted">${esc(x.note)}</span></span></div>`).join("");
+  $("cloneReplace").innerHTML=(D.clone_slots||[]).map(x=>
+    `<div class="queue-item"><span>${esc(x.emotion)}</span>
+     <label class="file-btn">বদলাও<input type="file" accept="audio/*" hidden data-slot="${x.slot}"></label></div>`).join("");
+  $("cloneReplace").querySelectorAll("input[type=file]").forEach(inp=>{
     inp.onchange=()=>{ const f=inp.files[0]; if(!f)return; const r=new FileReader();
-      r.onload=async()=>{ await api(`/api/clone-samples/${inp.dataset.slot}`,"POST",
-        {filename:f.name,data_base64:String(r.result).split(",")[1]}); toast("Sample save হয়েছে"); load(); };
+      r.onload=async()=>{ try{ await api(`/api/clone-samples/${inp.dataset.slot}`,"POST",
+        {filename:f.name,data_base64:String(r.result).split(",")[1]});
+        toast("Reference বদলেছে"); load(); }catch(e){ toast(e.message); } };
       r.readAsDataURL(f); };});
+  $("masterSample").onchange=e=>{ const f=e.target.files[0]; if(!f)return;
+    toast("Sample নিচ্ছি, emotion ভাগ করছি…"); const r=new FileReader();
+    r.onload=async()=>{ try{ const out=await api("/api/clone-samples/master","POST",
+      {filename:f.name,data_base64:String(r.result).split(",")[1]});
+      toast(out.manifest&&out.manifest.split_done?"✅ ৮টা emotion reference তৈরি":"Sample save হয়েছে — অবস্থা দেখো");
+      speak(out.clone?out.clone.note:"", false); load();
+    }catch(err){ toast(err.message); } };
+    r.readAsDataURL(f); };
+  $("cloneDelete").onclick=async()=>{ if(!confirm("Sample মুছে ফেলবে? Clone reference সব যাবে।"))return;
+    await api("/api/clone-samples/master","DELETE"); toast("Sample মোছা হয়েছে"); load(); };
+  $("voiceInfo").innerHTML=(D.voice_profiles||[]).map(v=>
+    `<div>🎙 <b>${esc(v.name)}</b> <span class="muted">${esc(v.route)}${v.note?" · "+esc(v.note):""}</span></div>`).join("")+
+    (D.voice_styles||[]).map(v=>`<div>🎚 <b>${esc(v.label)}</b> <span class="muted">${esc(v.desc)}</span></div>`).join("");
   $("musicList").innerHTML=(D.music_tracks||[]).filter(m=>m.id!=="none").map(m=>
     `<div class="queue-item"><span>🎵 <b>${esc(m.name)}</b> <span class="muted">${esc(m.mood)} · ${m.bpm} BPM · ${esc(m.license)}</span></span></div>`).join("");
-  $("charList").innerHTML=(D.characters||[]).map(c=>
-    `<figure><img alt="${esc(c.name)}" src="/api/characters/${c.id}.svg"><figcaption>${esc(c.name)}</figcaption></figure>`).join("");
+  $("charList").innerHTML=(D.characters||[]).map(ch=>
+    `<figure><img alt="${esc(ch.name)}" src="/api/characters/${ch.id}.svg"><figcaption>${esc(ch.name)}</figcaption></figure>`).join("");
 }
 
 /* ---------- triggers ---------- */

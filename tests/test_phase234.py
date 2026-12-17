@@ -66,7 +66,7 @@ def main():
         check("bootstrap ৭২ style + voice/music/cartoon",
               len(boot["styles"]) == 72 and len(boot["voice_profiles"]) == 6
               and len(boot["music_tracks"]) >= 8 and len(boot["characters"]) == 6
-              and len(boot["clone_slots"]) == 5)
+              and len(boot["clone_slots"]) == 8)
         # cartoon project
         code, pc = call("/api/projects", "POST", {"topic": "বন্ধুর পরামর্শ গল্প",
             "kind": "cartoon", "size": "9:16", "style": "storybook-soft", "seconds": 15})

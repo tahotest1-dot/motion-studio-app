@@ -21,7 +21,10 @@ import sys; sys.path.insert(0, str(BASE))
 from studio_data import (STYLES, VOICE_PROFILES, VOICES, MUSIC_TRACKS, MUSICS,
     CLONE_SLOTS, CHARACTERS, BACKGROUNDS, MOUTH_STATES, character_svg)
 import audio_engine
+import voice_direction as vd
 LOCK = threading.Lock()
+CLONE_SLOTS = vd.CLONE_SLOTS  # v9: ৮টা emotion/style reference (এক বড় sample থেকে ভাগ)
+VOICE_DIR = Path(os.environ.get("MOTION_VOICE_DIR", BASE / "data" / "voice-samples"))
 
 APP_NAME = os.environ.get("APP_NAME", "মোশন কারিগর")  # placeholder নিজের নাম; তাহসান পরে final করবে
 
@@ -44,6 +47,8 @@ RULES = [
  "Auto idea: প্রতিদিন trending থেকে বিষয় আসবে, আগের বিষয় repeat হবে না, তোমাকে idea দিতে হবে না।",
  "Publish gate: তোমার Final OK ছাড়া কিছু publish হবে না।",
  "Quality gate: প্রতিটা ভিডিও code দিয়ে /100 score হবে, দুর্বল হলে auto-repair হবে।",
+ "Voice direction: প্রতিটা scene-এ emotion/style/গতি/বিরতি/জোর/উচ্চারণ direction বসবে; clone হলে emotion অনুযায়ী reference segment, না হলে একই direction Gemini/Google voice-এ যাবে।",
+ "Clone সততা: sample থাকলেই clone চালু বলা যাবে না — clone engine (hook) যুক্ত ও test না হলে status-এ পরিষ্কার বলতে হবে।",
 ]
 def quality_gate(scenes):
     """Rules code দিয়ে যাচাই + score; create_project-এ auto-repair-এর পর ডাকা হয়।"""
@@ -147,6 +152,7 @@ STRICT GATES (একটা ভাঙলে নিজে rewrite করে তা
 4) title সর্বোচ্চ 8 শব্দ, sub 12, সহজ বাংলা+AI/Free keyword, যুক্তাক্ষর ঠিক,
 রোবোটিক লাইন নিষেধ, এক scene-এ এক idea।
 5) Visual বৈচিত্র্য: পরপর একই icon/layout নয়, মুখে যা স্ক্রিনে তাই।
+5b) Voice: প্রতি scene-এ আলাদা emotion দাও (hook=উৎসাহী, step=বন্ধুসুলভ, বিস্ময়=অবাক, warning=সিরিয়াস, CTA=হাসিখুশি CTA); voice_line ছোট বাক্যে, সংখ্যা ও ইংরেজি নাম এমনভাবে লেখো যাতে উচ্চারণ পরিষ্কার হয়; রোবোটিক একঘেয়ে লাইন নিষেধ।
 6) নিজে score করো /100, 90-এর নিচে হলে দুর্বল scene আগে ঠিক করো।
 শুধু JSON দাও, অন্য কিছু নয়:
 {{"script":"পুরো voiceover লেখা","scenes":[{{"type":"hook|point|step|warning|cta","kicker":"ছোট উপরের লেখা","title":"বড় লেখা","sub":"নিচের লেখা","seconds":3.5,"layout":"text-icon","icon":"bolt","emotion":"উৎসাহী","voice_line":"এই scene-এ যা বলা হবে"}}]}}
@@ -336,7 +342,9 @@ def expand_to_duration(scenes, topic, seconds, emotion="উৎসাহী"):
             "kicker": f"অধ্যায় {chapter} · ধাপ {i+1}", "title": title,
             "sub": " ".join(str(base.get("sub") or topic).split()[:12]),
             "seconds": per_scene, "layout": "text-icon", "icon": base.get("icon", "bolt"),
-            "emotion": emotion,
+            "emotion": ("সিরিয়াস" if "ভুল" in beat else
+                        "অবাক" if "ট্রিক" in beat else
+                        "উৎসাহী" if i % 4 == 0 else "বন্ধুসুলভ"),
             "voice_line": f"{beat}। {base.get('voice_line') or topic} এই ধাপটা মন দিয়ে দেখুন।"})
     out.append(dict(cta, seconds=per_scene))
     return sync_scenes(repair_scenes(out), topic)
@@ -354,7 +362,7 @@ def render_estimate(seconds, size="9:16"):
                  "Script/scene/voice sync এখনই তৈরি, MP4 render queue-তে chunk অনুযায়ী হবে।")}
 
 def create_project(topic, kind="motion", vtype="tutorial", size="9:16", style="neon-circuit",
-                   emotion="উৎসাহী", seconds=30, source="manual"):
+                   emotion="উৎসাহী", seconds=30, source="manual", voice_style="auto"):
     seconds = int(seconds) if int(seconds) in DURATION_OPTIONS else min(DURATION_OPTIONS, key=lambda x: abs(x-int(seconds)))
     script, scenes, used, attempts, fallback = generate(topic, kind, vtype, emotion, seconds)
     scenes = expand_to_duration(scenes, topic, seconds, emotion)
@@ -365,7 +373,8 @@ def create_project(topic, kind="motion", vtype="tutorial", size="9:16", style="n
         "size": size if size in SIZES else "9:16", "style": st["id"], "style_reason": style_reason, "emotion": emotion,
         "script": script, "scenes": scenes, "stage": "scene",
         "colors": {"bg": st["bg"], "bg2": st["bg2"], "text": st["text"], "accent": st["accent"]},
-        "voice": VOICES[0], "music": st.get("music_suggestion", MUSICS[0]), "music_volume": 30,
+        "voice": VOICES[0], "voice_style": voice_style if voice_style in vd.VOICE_STYLES else "auto",
+        "music": st.get("music_suggestion", MUSICS[0]), "music_volume": 30,
         "logo": {"text": "", "image": "", "corner": "top-right", "size": 64},
         "ai_used": used, "ai_attempts": attempts, "source": source, "quality": quality_gate(scenes),
         "duration_seconds": seconds, "total_seconds": round(sum(x["seconds"] for x in scenes), 1),
@@ -374,6 +383,7 @@ def create_project(topic, kind="motion", vtype="tutorial", size="9:16", style="n
     }
     if kind == "cartoon":
         proj["cartoon"] = cartoon_plan(topic, scenes)
+    vd.direct_project(proj)  # v9: প্রতিটা scene-এ emotion/pronunciation direction
     with LOCK:
         STORE["projects"].insert(0, proj)
         if fallback:
@@ -401,30 +411,203 @@ def cartoon_plan(topic, scenes):
             "story_arc": ["শুরু (সমস্যা)", "মাঝখান (কথোপকথন)", "শেষ (শিক্ষা/মজার মোড়)"]}
 
 def clone_status():
-    d = BASE / "data" / "voice-samples"; out = []
+    d = VOICE_DIR; out = []
+    manifest = vd.read_manifest(d) if d.exists() else None
+    seg_by_slot = {x.get("slot"): x for x in (manifest or {}).get("segments", [])}
     for i, slot in enumerate(CLONE_SLOTS):
         f = next((x for x in d.glob(f"slot-{i}.*")), None) if d.exists() else None
+        seg = seg_by_slot.get(i) or {}
         out.append({"slot": i, "emotion": slot, "present": bool(f),
                     "file": f.name if f else None,
-                    "note": "sample আছে" if f else "sample বাকি — ১০-১৫ সেকেন্ড শান্ত ঘরে রেকর্ড"})
+                    "seconds": seg.get("seconds"),
+                    "source": "master-split" if seg else ("আলাদা upload" if f else None),
+                    "note": (f"reference তৈরি ({seg.get('seconds')} সেকেন্ড)" if seg else
+                             "sample আছে" if f else
+                             "বাকি — এক বড় ২-৩ মিনিটের sample দিলে নিজে ভাগ হবে")})
     return out
 
+def clone_engine_status():
+    """সৎ clone অবস্থা: sample থাকা আর clone engine চালু থাকা এক কথা নয়।"""
+    slots = clone_status()
+    ready = sum(1 for x in slots if x["present"])
+    d = VOICE_DIR
+    manifest = vd.read_manifest(d) if d.exists() else None
+    master = next((x.name for x in d.glob("master.*")), None) if d.exists() else None
+    hook = bool(os.environ.get("CLONE_TTS_URL", "").strip())
+    if hook and ready >= 5:
+        state, note = "ready", "Clone engine যুক্ত ও reference তৈরি — hook/CTA-তে clone আগে চলবে।"
+    elif ready >= 5:
+        state, note = "sample_ready_engine_missing", ("Reference sample তৈরি, কিন্তু clone engine এখনো যুক্ত নয় — "
+            "তাই এখন Gemini/Google voice direction মেনে বলবে, তোমার গলা নয়। Engine যুক্ত হলেই clone চলবে।")
+    elif master:
+        state, note = "master_saved_split_pending", ("বড় sample save হয়েছে, কিন্তু emotion ভাগ সম্পূর্ণ হয়নি — "
+            + str((manifest or {}).get("note") or "WAV দিলে নিজে ভাগ হবে।"))
+    else:
+        state, note = "no_sample", "Clone sample এখনো দেওয়া হয়নি — Settings-এ একটা বড় ২-৩ মিনিটের sample দিলেই ৮টা emotion reference নিজে ভাগ হবে।"
+    return {"state": state, "note": note, "slots_ready": ready, "slots_total": len(CLONE_SLOTS),
+            "master_present": bool(master), "master_file": master,
+            "split_done": bool((manifest or {}).get("split_done")),
+            "analysis": (manifest or {}).get("analysis"),
+            "engine_hook_configured": hook,
+            "engine_ready": bool(hook and ready >= 5),
+            "fallback": "gemini-tts -> google-free-tts -> guide-voice",
+            "storage_note": "Free server restart/redeploy-এ sample মুছতে পারে — আসল record ফোনেও রেখে দাও।",
+            "sample_guide": vd.SAMPLE_GUIDE}
+
+def _clone_tts(text, direction):
+    """Clone hook: CLONE_TTS_URL-এ POST {text, directed_text, emotion, style,
+    reference_slot, reference_audio_base64, settings}। উত্তর audio bytes অথবা
+    JSON {audio_base64, content_type}। Token থাকলে CLONE_TTS_TOKEN header-এ যায়,
+    কখনো status/UI-তে দেখানো হয় না।"""
+    url = os.environ.get("CLONE_TTS_URL", "").strip()
+    if not url:
+        raise ValueError("clone engine যুক্ত নয় (CLONE_TTS_URL নেই)")
+    slot = direction.get("reference_slot", 1)
+    ref = next((x for x in VOICE_DIR.glob(f"slot-{slot}.*")), None)
+    payload = {"text": text, "directed_text": direction.get("directed_text", text),
+               "emotion": direction.get("emotion"), "style": direction.get("style"),
+               "reference_slot": slot, "reference_emotion": direction.get("reference_emotion"),
+               "settings": direction.get("clone_settings") or {},
+               "rate": direction.get("rate"), "pitch": direction.get("pitch"),
+               "pause_after": direction.get("pause_after"),
+               "emphasis": direction.get("emphasis") or [],
+               "language": "bn"}
+    if ref and ref.exists() and ref.stat().st_size <= 4_000_000:
+        payload["reference_audio_base64"] = base64.b64encode(ref.read_bytes()).decode()
+        payload["reference_filename"] = ref.name
+    headers = {"Content-Type": "application/json", "User-Agent": "MotionKarigor/1.0"}
+    tok = os.environ.get("CLONE_TTS_TOKEN", "").strip()
+    if tok:
+        headers["Authorization"] = "Bearer " + tok
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers)
+    with urllib.request.urlopen(req, timeout=90) as r:
+        ctype = r.headers.get("Content-Type", "")
+        body = r.read()
+    if "json" in ctype:
+        d = json.loads(body.decode())
+        if not d.get("audio_base64"):
+            raise ValueError("clone hook audio দেয়নি")
+        return base64.b64decode(d["audio_base64"]), d.get("content_type", "audio/wav"), "clone-hook"
+    if len(body) < 500:
+        raise ValueError("clone hook খালি audio দিয়েছে")
+    return body, ctype or "audio/wav", "clone-hook"
+
+def _decode_to_samples(data, ctype=""):
+    """WAV সরাসরি; MP3/অন্য format ffmpeg থাকলে। না পারলে exception (সৎ fallback)।"""
+    if data[:4] == b"RIFF" or "wav" in ctype:
+        return vd.decode_wav_bytes(data)
+    import shutil, tempfile
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise ValueError("MP3 decode-এর ffmpeg এই server-এ নেই")
+    with tempfile.TemporaryDirectory() as td:
+        src, dst = Path(td) / "in.audio", Path(td) / "out.wav"
+        src.write_bytes(data)
+        r = subprocess.run([ffmpeg, "-y", "-v", "error", "-i", str(src),
+                            "-ac", "1", "-ar", "22050", str(dst)],
+                           capture_output=True, timeout=60)
+        if r.returncode != 0 or not dst.exists():
+            raise ValueError("audio decode হয়নি")
+        return vd.decode_wav_bytes(dst.read_bytes())
+
+def _fit_samples(samples, sr, seconds):
+    """Scene সময়ে বসাও: resample 22050, loudness সমান, কম হলে বিরতি, বেশি হলে
+    হালকা গতি বদল (pitch সামান্য) নয়তো ছাঁটা — sync plan-এ সৎভাবে লেখা থাকে।"""
+    target_sr = audio_engine.SR
+    if sr != target_sr and samples:
+        n = max(1, int(len(samples) * target_sr / sr))
+        samples = [samples[min(len(samples) - 1, int(i * sr / target_sr))] for i in range(n)]
+        sr = target_sr
+    samples = vd.clean_segment(samples, sr)
+    want = int(seconds * sr)
+    note = "ঠিক সময়ে"
+    if len(samples) > want:
+        ratio = len(samples) / want
+        if ratio <= 1.18:
+            samples = [samples[min(len(samples) - 1, int(i * ratio))] for i in range(want)]
+            note = "হালকা গতি বাড়িয়ে scene-এ মেলানো"
+        else:
+            samples = samples[:want]; note = "লম্বা হওয়ায় শেষ ছাঁটা — script ছোট করলে ভালো"
+    elif len(samples) < want:
+        samples = samples + [0.0] * (want - len(samples)); note = "শেষে স্বাভাবিক বিরতি"
+    return samples, note
+
 def build_project_audio(proj):
-    """Voice (fallback guide) + music synth + auto-duck mix; sync planসহ।"""
+    """Directed voice: clone (hook/CTA আগে, engine থাকলে) -> Gemini TTS ->
+    Google free TTS -> guide tone। প্রতিটা scene-এর আসল route generation
+    sheet-এ লেখা থাকে; clone না চললে সেটা লুকানো হয় না।"""
+    if not proj.get("voice_direction"):
+        vd.direct_project(proj)
     outdir = BASE / "data" / "audio"; outdir.mkdir(parents=True, exist_ok=True)
     total = sum(s["seconds"] for s in proj["scenes"])
     profile = next((v for v in VOICE_PROFILES if v["name"] == proj["voice"]), VOICE_PROFILES[0])
-    voice_path, plan = audio_engine.synth_guide_voice(
-        proj["scenes"], outdir / f"{proj['id']}-voice.wav", pitch=profile["pitch"])
+    clone = clone_engine_status()
+    want_clone_all = profile["id"] == "bn-clone" or os.environ.get("CLONE_FULL") == "1"
+    real_tts_ok = total <= 180 and len(proj["scenes"]) <= 24
+    all_samples, plan, t = [], [], 0.0
+    clone_used = 0
+    for i, s in enumerate(proj["scenes"]):
+        d = s["voice_direction"]
+        routes = []
+        if clone["engine_ready"] and (want_clone_all or s.get("type") in ("hook", "cta")):
+            routes.append(("clone", lambda d=d: _clone_tts(d["spoken_text"], d)))
+        if real_tts_ok and os.environ.get("MOTION_DISABLE_REAL_TTS") != "1":
+            routes.append(("gemini/google-tts", lambda d=d: synth_speech(d["spoken_text"], d)))
+        samples, used_route, fit_note, errors = None, None, "", []
+        for name, fn in routes:
+            try:
+                data, ctype, route = fn()
+                raw, sr = _decode_to_samples(data, ctype)
+                samples, fit_note = _fit_samples(raw, sr, float(s["seconds"]))
+                used_route = route; break
+            except Exception as e:
+                errors.append(f"{name}: {type(e).__name__}")
+        if samples is None:
+            # guide tone fallback (scene-এর direction rate/pitchসহ)
+            tmp = outdir / f"{proj['id']}-guide-{i}.wav"
+            audio_engine.synth_guide_voice([s], tmp, pitch=profile["pitch"])
+            raw, sr = vd.decode_wav_bytes(tmp.read_bytes())
+            samples, fit_note = _fit_samples(raw, sr, float(s["seconds"]))
+            used_route = "guide-voice-fallback"
+        if used_route == "clone-hook":
+            clone_used += 1
+        all_samples.extend(samples)
+        plan.append({"scene_id": s.get("id"), "start": round(t, 3),
+                     "end": round(t + float(s["seconds"]), 3),
+                     "emotion": d["emotion"], "style": d["style"],
+                     "reference_slot": d["reference_slot"],
+                     "rate": d["rate"], "pitch": d["pitch"],
+                     "pause_after": d["pause_after"], "emphasis": d["emphasis"],
+                     "pronunciation": d["pronunciation"],
+                     "route_used": used_route, "fit": fit_note, "errors": errors,
+                     "text": d["clean_text"]})
+        t += float(s["seconds"])
+        sheet = proj["voice_direction"]["generation_sheet"]
+        if i < len(sheet):
+            sheet[i]["route_used"] = used_route
+    voice_path = outdir / f"{proj['id']}-voice.wav"
+    voice_path.write_bytes(vd.encode_wav_bytes(all_samples, audio_engine.SR))
     music_path = audio_engine.synth_music(proj["music"], total,
         outdir / f"{proj['id']}-music.wav", volume=1.0)
     mixed = audio_engine.mix_duck(voice_path, music_path,
         outdir / f"{proj['id']}-mixed.wav", music_volume=proj["music_volume"]/100)
     lips = audio_engine.lipsync_frames(voice_path)
+    routes_used = sorted({x["route_used"] for x in plan})
+    if clone_used:
+        note = f"Clone voice চলেছে {clone_used}/{len(plan)} scene-এ (hook/CTA আগে); বাকি scene-এ directed fallback।"
+    elif not clone["engine_ready"]:
+        note = ("সৎ কথা: clone এখনো চলেনি — " + clone["note"] +
+                " Direction মেনে " + ", ".join(routes_used) + " চলেছে।")
+    else:
+        note = "Clone engine আছে কিন্তু এই build-এ clone route সফল হয়নি; directed fallback চলেছে।"
+    if not real_tts_ok:
+        note += " লম্বা ভিডিওর voice chunk ধরে বানাতে হবে (একবারে নয়)।"
     return {"voice_file": str(voice_path), "music_file": str(music_path),
             "mixed_file": str(mixed), "seconds": round(total,2), "sync_plan": plan,
-            "lipsync_frames": lips, "voice_route": profile["route"],
-            "honest_note": "key/sample ছাড়া guide-voice fallback; আসল বাংলা TTS/clone key বা sample এলে"}
+            "lipsync_frames": lips, "voice_route": ", ".join(routes_used),
+            "clone_used_scenes": clone_used, "clone_status": clone,
+            "voice_direction_score": proj["voice_direction"]["score"],
+            "honest_note": note}
 
 def remotion_export(proj):
     """remotion-template-এর scene JSON আকারে export (Phase 0 proof-এর একই কাঠামো)।"""
@@ -435,8 +618,10 @@ def remotion_export(proj):
                        "start": s.get("start"), "end": s.get("end"), "layout": s.get("layout"),
                        "movement": s.get("movement"), "image_keyword": s.get("image_keyword"),
                        "image_source": s.get("image_source"),
-                       "highlight": [], "character": s.get("character"),
-                       "speaker": s.get("speaker")})
+                       "highlight": (s.get("voice_direction") or {}).get("emphasis", []),
+                       "character": s.get("character"),
+                       "speaker": s.get("speaker"),
+                       "voice_direction": s.get("voice_direction")})
         subs.append({"start": round(t, 3), "end": round(t + s["seconds"], 3),
                      "text": s.get("voice_line") or s["title"]})
         t += s["seconds"]
@@ -453,6 +638,8 @@ def remotion_export(proj):
             "font": STYLE_BY_ID.get(proj["style"], {}).get("font", "Hind Siliguri"),
             "anim": STYLE_BY_ID.get(proj["style"], {}).get("anim", "pop"),
             "transition": STYLE_BY_ID.get(proj["style"], {}).get("transition", "fade"),
+            "voice_style": proj.get("voice_style", "auto"),
+            "director_script": (proj.get("voice_direction") or {}).get("director_script"),
             "cartoon": proj.get("cartoon")}
 
 
@@ -773,7 +960,9 @@ def _seconds_of(t):
     return None
 def _defaults():
     d = STORE["settings"].setdefault("assistant_defaults",
-        {"emotion":"উৎসাহী","kind":"motion","video_type":"tutorial","size":"9:16","seconds":30})
+        {"emotion":"উৎসাহী","kind":"motion","video_type":"tutorial","size":"9:16","seconds":30,
+         "voice_style":"auto"})
+    d.setdefault("voice_style", "auto")
     return d
 def _fmt_triggers():
     if not STORE["triggers"]: return "এখন কোনো trigger/time সেট নেই।"
@@ -804,6 +993,46 @@ def assistant_command(raw, confirmed=False):
     wants_list = _has(t, "দেখাও", "কি কি", "কী কী", "list", "dekhao", "কয়টা", "কখন")
     wants_video = _has(t, "ভিডিও বানাও", "ভিডিও তৈরি", "video banao", "video bana", "ভিডিও করো", "বানাও")
     wants_trigger = _has(t, "ট্রিগার", "trigger", "টাইম", "time", "schedule", "সময় সেট", "প্রতিদিন")
+
+    # --- Clone voice / sample / voice direction (সৎ অবস্থা, লুকানো নয়) ---
+    if _has(t, "clone", "ক্লোন", "আমার গলা", "sample", "স্যাম্পল", "ভয়েস sample"):
+        c = clone_engine_status()
+        if _has(t, "কিভাবে", "কীভাবে", "কি দিতে", "কী দিতে", "record", "রেকর্ড", "পড়বো", "দেবো", "দিবো"):
+            lines = " ".join(f"{i+1}) {x['label']}: {x['instruction']}।"
+                             for i, x in enumerate(vd.SAMPLE_SECTIONS))
+            return _reply("একটাই বড় record লাগবে, ২-৩ মিনিট। " + vd.SAMPLE_GUIDE["instruction"] +
+                          " Settings-এ গিয়ে “বড় sample দাও” চাপো। পড়ার অংশগুলো: " + lines,
+                          action="clone_sample_guide", data={"tab": "settings", "clone": c})
+        return _reply(f"Clone অবস্থা: {c['slots_ready']}/{c['slots_total']} emotion reference তৈরি। {c['note']} {c['storage_note']}",
+                      action="clone_status", data={"tab": "settings", "clone": c})
+    _style_words = {"documentary": ("documentary voice", "ডকুমেন্টারি voice", "ডকুমেন্টারি গলা"),
+                    "podcast": ("podcast voice", "পডকাস্ট voice", "পডকাস্ট গলা"),
+                    "storyteller": ("storyteller", "গল্পকার", "গল্পের গলা"),
+                    "news": ("news voice", "সংবাদ গলা", "খবরের গলা", "presenter"),
+                    "voiceover": ("voiceover", "ভয়েসওভার", "pro voice", "পেশাদার গলা")}
+    _vstyle = next((k for k, words in _style_words.items() if _has(t, *words)), None)
+    if _vstyle and _has(t, "করো", "দাও", "বদল", "style", "স্টাইল", "গলা", "voice") and not wants_video:
+        with LOCK:
+            d["voice_style"] = _vstyle
+            applied = ""
+            if STORE["projects"]:
+                proj = STORE["projects"][0]
+                proj["voice_style"] = _vstyle; vd.direct_project(proj)
+                applied = f" শেষ ভিডিওতেও direction বসিয়েছি ({proj['topic'][:40]})।"
+            save_store(STORE)
+        return _reply(f"✅ Voice style: {vd.VOICE_STYLES[_vstyle]['label']} — {vd.VOICE_STYLES[_vstyle]['desc']}।{applied}",
+                      action="voice_style_set", data={"voice_style": _vstyle})
+    if _has(t, "direction দেখাও", "director script", "ভয়েস direction", "উচ্চারণ দেখাও"):
+        if not STORE["projects"]:
+            return _reply("আগে একটা ভিডিও বানাও, তারপর প্রতি scene-এর voice direction দেখাবো।",
+                          action="direction_none")
+        proj = STORE["projects"][0]
+        if not proj.get("voice_direction"):
+            vd.direct_project(proj)
+        vdinfo = proj["voice_direction"]
+        return _reply(f"Voice direction ({vdinfo['style_label']}, score {vdinfo['score']}/100): " +
+                      vdinfo["director_script"][:1200],
+                      action="voice_direction", data={"tab": "video", "project_id": proj["id"]})
 
     # --- Publish queue: একবার batch approve, serially সময়মতো (ঘুমালেও) ---
     wants_approve = _has(t, "approve", "final ok", "সব ok", "সবগুলো ok", "queue সেট", "publish সেট", "publish queue")
@@ -843,9 +1072,9 @@ def assistant_command(raw, confirmed=False):
         try:
             audio = build_project_audio(last)
             with LOCK:
-                last["audio"] = {k: audio[k] for k in ("seconds", "sync_plan", "voice_route", "honest_note")}
+                last["audio"] = {k: audio[k] for k in ("seconds", "sync_plan", "voice_route", "honest_note", "clone_used_scenes")}
                 save_store(STORE)
-            return _reply(f"🎙 Voice+music তৈরি ({audio['seconds']} সেকেন্ড)।", action="audio_done",
+            return _reply(f"🎙 Voice+music তৈরি ({audio['seconds']} সেকেন্ড)। {audio['honest_note']}", action="audio_done",
                           data={"project_id": last["id"]})
         except Exception as e:
             return _reply(f"Voice বানাতে সমস্যা: {e}", action="audio_fail")
@@ -971,7 +1200,7 @@ def assistant_command(raw, confirmed=False):
                 if vtype: p["video_type"] = vtype
                 p["updated"] = now_str(); applied = f" শেষ ভিডিওতেও বসিয়েছি ({p['topic'][:40]})।"
             save_store(STORE)
-        return _reply(f"✅ সেট হয়েছে: emotion {d['emotion']}, ধরন {d['kind']}, type {d['video_type']}, {d['seconds']} সেকেন্ড।{applied}",
+        return _reply(f"✅ সেট হয়েছে: emotion {d['emotion']}, ধরন {d['kind']}, type {d['video_type']}, {d['seconds']} সেকেন্ড, voice style {vd.VOICE_STYLES[d.get('voice_style','auto')]['label']}।{applied}",
                       action="defaults_set", data={"defaults": dict(d)})
 
     # --- ভিডিও বানাও (বিষয়সহ / auto) ---
@@ -995,7 +1224,8 @@ def assistant_command(raw, confirmed=False):
         # নির্দেশের শব্দ বিষয় থেকে পরিষ্কার
         topic = re.sub(r"\b(কার্টুন|motion|tutorial|news|story|list|documentary|advertising)\b", "", topic).strip(" -") or topic
         p = create_project(topic[:200], kind or d["kind"], vtype or d["video_type"], d["size"],
-                           "auto", emotion or d["emotion"], seconds or d["seconds"], source="assistant")
+                           "auto", emotion or d["emotion"], seconds or d["seconds"], source="assistant",
+                           voice_style=_vstyle or d.get("voice_style", "auto"))
         with LOCK:
             STORE["queue"].insert(0, {"id": uuid.uuid4().hex[:8], "kind": "video-package",
                 "project_id": p["id"], "topic": p["topic"],
@@ -1031,7 +1261,7 @@ def assistant_command(raw, confirmed=False):
                       action="project_list", data={"projects": [p["id"] for p in STORE["projects"][:5]]})
     if _has(t, "help", "সাহায্য", "কি পারো", "কী পারো", "কিভাবে"):
         return _reply("বললেই হবে: “সকাল ৯টা আর রাত ৯টায় trigger সেট করো”, “ফ্রি AI নিয়ে ভিডিও বানাও”, "
-                      "“কার্টুন ভিডিও বানাও, emotion হাসিখুশি”, “schedule দেখাও”, “রাত ৯টার trigger মুছো”।",
+                      "“কার্টুন ভিডিও বানাও, emotion হাসিখুশি”, “schedule দেখাও”, “clone অবস্থা বলো”, “documentary voice style করো”।",
                       action="help")
     # --- সাধারণ কথা/প্রশ্ন: সত্যিকারের helpful assistant ---
     if _has(t, "আসসালামু", "হ্যালো", "হাই", "hello", "কেমন আছো", "কেমন আছেন"):
@@ -1082,13 +1312,17 @@ def _pcm_to_loud_wav(pcm, rate=24000):
         w.writeframes(struct.pack(f"<{len(samples)}h", *samples))
     return buf.getvalue(), round(gain, 2)
 
-def _gemini_tts(text):
+def _gemini_tts(text, direction=None):
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not key: raise ValueError("no gemini key")
     model = os.environ.get("GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts")
     voice = os.environ.get("GEMINI_TTS_VOICE", "Kore")
-    prompt = ("নিচের লেখাটা স্পষ্ট, জোরে, স্বাভাবিক বন্ধুসুলভ বাংলায় বলো। "
-              "ধীরে নয়, পরিষ্কার উচ্চারণে: " + text)
+    d = direction or {}
+    prompt = ("তুমি একজন পেশাদার বাংলা voiceover শিল্পী। নিচের লেখাটা স্পষ্ট, জোরে, "
+              f"{d.get('style_label','বন্ধুসুলভ')} ধাঁচে, {d.get('emotion','বন্ধুসুলভ')} emotion-এ বলো। "
+              f"গতি স্বাভাবিকের {d.get('rate',1.0)} গুণ, {d.get('contour','স্বাভাবিক ওঠানামা')}। "
+              + (f"এই শব্দগুলোতে জোর দাও: {', '.join(d.get('emphasis') or [])}। " if d.get("emphasis") else "")
+              + "সংখ্যা ও ইংরেজি নাম পরিষ্কার উচ্চারণে, রোবোটিক নয়, মানুষের মতো শ্বাস-বিরতিসহ: " + text)
     d = _http_json(
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
         {"contents": [{"parts": [{"text": prompt}]}],
@@ -1103,7 +1337,7 @@ def _gemini_tts(text):
     wav, gain = _pcm_to_loud_wav(pcm, rate)
     return wav, "audio/wav", f"gemini-tts gain={gain}"
 
-def _google_tts(text):
+def _google_tts(text, direction=None):
     # free, key লাগে না; লম্বা লেখা টুকরো করে জোড়া
     chunks, cur = [], ""
     for word in text.split():
@@ -1122,13 +1356,18 @@ def _google_tts(text):
     if len(audio) < 500: raise ValueError("google tts empty")
     return audio, "audio/mpeg", "google-free-tts"
 
-def synth_speech(text):
+def synth_speech(text, direction=None):
     text = re.sub(r"[*#`_>]", "", str(text or "")).strip()[:900]
     if not text: raise ValueError("empty text")
+    if direction is None:
+        spoken, _ = vd.pronounce_text(text)
+        text = spoken
     errors = []
     for fn in (_gemini_tts, _google_tts):
+        if fn is _google_tts and os.environ.get("MOTION_DISABLE_GOOGLE_TTS") == "1":
+            errors.append("_google_tts: disabled"); continue
         try:
-            return fn(text)
+            return fn(text, direction)
         except Exception as e:
             errors.append(f"{fn.__name__}: {type(e).__name__}")
     raise RuntimeError("; ".join(errors))
@@ -1176,7 +1415,7 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"app": APP_NAME, "time_dhaka": now_str(),
                 "providers": provider_status(STORE["settings"]["provider_order"]),
                 "styles": len(STYLES), "projects": len(STORE["projects"]),
-                "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"]), "assistant": True, "assistant_defaults": _defaults(), "rules": RULES, "duration_options": DURATION_OPTIONS, "voice": {"recognition": "bn-BD", "spoken_reply_default": True, "tts": "gemini->google->native", "loud_normalized": True}})
+                "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"]), "assistant": True, "assistant_defaults": _defaults(), "rules": RULES, "duration_options": DURATION_OPTIONS, "voice": {"recognition": "bn-BD", "spoken_reply_default": True, "tts": "clone-hook->gemini->google->native", "loud_normalized": True, "clone": clone_engine_status(), "voice_styles": list(vd.VOICE_STYLES)}})
         if path == "/api/topics":
             return self._send(200, {"topics": fetch_trending(),
                 "note": "Google Trends BD + Google News BD থেকে auto; আগের বিষয় repeat হবে না"})
@@ -1185,6 +1424,8 @@ class H(BaseHTTPRequestHandler):
                                     "connected": publish_connected()})
         if path == "/api/rules":
             return self._send(200, {"rules": RULES})
+        if path == "/api/clone/status":
+            return self._send(200, {"clone": clone_engine_status(), "clone_slots": clone_status()})
         if path == "/api/bootstrap":
             order = STORE["settings"]["style_order"]
             styles = sorted(STYLES, key=lambda s: order.index(s["id"]) if s["id"] in order else 99)
@@ -1193,7 +1434,9 @@ class H(BaseHTTPRequestHandler):
                 "video_types": VIDEO_TYPES, "layouts": LAYOUTS, "icons": ICONS, "duration_options": DURATION_OPTIONS,
                 "providers": provider_status(STORE["settings"]["provider_order"]),
                 "voice_profiles": VOICE_PROFILES, "music_tracks": MUSIC_TRACKS,
-                "clone_slots": clone_status(), "characters": CHARACTERS,
+                "clone_slots": clone_status(), "clone": clone_engine_status(),
+                "voice_styles": [{"id": k, **v} for k, v in vd.VOICE_STYLES.items()],
+                "characters": CHARACTERS,
                 "backgrounds": BACKGROUNDS, "mouth_states": MOUTH_STATES,
                 "custom_styles": STORE.get("custom_styles", []),
                 "favorites": STORE.get("favorites", []),
@@ -1238,7 +1481,8 @@ class H(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "বিষয় লিখুন"})
             p = create_project(topic, b.get("kind", "motion"), b.get("video_type", "tutorial"),
                                b.get("size", "9:16"), b.get("style", "neon-circuit"),
-                               b.get("emotion", "উৎসাহী"), int(b.get("seconds", 30)))
+                               b.get("emotion", "উৎসাহী"), int(b.get("seconds", 30)),
+                               voice_style=str(b.get("voice_style", "auto")))
             return self._send(201, p)
         m = re.match(r"^/api/projects/([\w-]+)/(duplicate|queue-render|ai-retry)$", path)
         if m:
@@ -1290,15 +1534,38 @@ class H(BaseHTTPRequestHandler):
                 elif sid: fav.append(sid)
                 save_store(STORE)
             return self._send(200, {"favorites": STORE["favorites"]})
-        m = re.match(r"^/api/clone-samples/(\d)$", path)
+        if path == "/api/clone-samples/master":
+            if not b.get("data_base64"):
+                return self._send(400, {"error": "একটা বড় sample file লাগবে (২-৩ মিনিট)"})
+            try:
+                data = base64.b64decode(b["data_base64"], validate=True)
+            except Exception:
+                return self._send(400, {"error": "sample file পড়া যায়নি"})
+            if len(data) < 20000:
+                return self._send(400, {"error": "sample খুব ছোট — ২-৩ মিনিটের একটা বড় record দাও"})
+            if len(data) > 30_000_000:
+                return self._send(400, {"error": "sample খুব বড় (৩০MB-এর বেশি) — ছোট করে দাও"})
+            manifest = vd.process_master_sample(
+                data, str(b.get("filename", "sample.wav")), VOICE_DIR)
+            return self._send(201, {"manifest": manifest, "clone": clone_engine_status(),
+                                    "clone_slots": clone_status()})
+        m = re.match(r"^/api/clone-samples/(\d+)$", path)
         if m:
             idx = int(m.group(1))
             if idx >= len(CLONE_SLOTS) or not b.get("data_base64"):
                 return self._send(400, {"error": "sample file লাগবে"})
-            ext = "mp3" if "mp3" in str(b.get("filename", "")) else "wav"
-            d = BASE / "data" / "voice-samples"; d.mkdir(parents=True, exist_ok=True)
-            (d / f"slot-{idx}.{ext}").write_bytes(base64.b64decode(b["data_base64"]))
-            return self._send(201, {"clone_slots": clone_status()})
+            try:
+                data = base64.b64decode(b["data_base64"], validate=True)
+            except Exception:
+                return self._send(400, {"error": "sample file পড়া যায়নি"})
+            ext = Path(str(b.get("filename", "sample.wav"))).suffix.lower().lstrip(".") or "wav"
+            if ext not in ("wav", "mp3", "m4a", "aac", "ogg", "webm", "flac"):
+                ext = "wav"
+            d = VOICE_DIR; d.mkdir(parents=True, exist_ok=True)
+            for old in d.glob(f"slot-{idx}.*"):
+                old.unlink()
+            (d / f"slot-{idx}.{ext}").write_bytes(data)
+            return self._send(201, {"clone_slots": clone_status(), "clone": clone_engine_status()})
         m = re.match(r"^/api/projects/([\w-]+)/audio$", path)
         if m:
             p = next((x for x in STORE["projects"] if x["id"] == m.group(1)), None)
@@ -1306,7 +1573,7 @@ class H(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "project নেই"})
             audio = build_project_audio(p)
             with LOCK:
-                p["audio"] = {k: audio[k] for k in ("seconds", "sync_plan", "voice_route", "honest_note")}
+                p["audio"] = {k: audio[k] for k in ("seconds", "sync_plan", "voice_route", "honest_note", "clone_used_scenes")}
                 save_store(STORE)
             return self._send(200, audio)
         if path == "/api/store/backup":
@@ -1358,7 +1625,14 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"topics": fetch_trending(force=True)})
         if path == "/api/tts":
             try:
-                audio, ctype, route = synth_speech(b.get("text", ""))
+                direction = None
+                if b.get("emotion") or b.get("voice_style"):
+                    direction = vd.direct_scene(
+                        {"voice_line": str(b.get("text", "")), "emotion": b.get("emotion", "বন্ধুসুলভ"),
+                         "type": "point"}, str(b.get("voice_style", "auto")))
+                    audio, ctype, route = synth_speech(direction["spoken_text"], direction)
+                else:
+                    audio, ctype, route = synth_speech(b.get("text", ""))
                 return self._send(200, audio, ctype, {"X-Voice-Route": route})
             except Exception as e:
                 return self._send(503, {"error": "server voice হয়নি, ফোনের voice চলবে", "detail": str(e)[:200]})
@@ -1388,14 +1662,26 @@ class H(BaseHTTPRequestHandler):
             if not p:
                 return self._send(404, {"error": "project নেই"})
             for k in ("topic", "kind", "video_type", "size", "style", "emotion", "script",
-                      "scenes", "stage", "colors", "voice", "music", "music_volume", "logo", "cartoon"):
+                      "scenes", "stage", "colors", "voice", "voice_style", "music", "music_volume", "logo", "cartoon"):
                 if k in b:
                     p[k] = b[k]
+            if p.get("voice_style") not in vd.VOICE_STYLES:
+                p["voice_style"] = "auto"
+            vd.direct_project(p)  # edit হলেই direction নতুন করে বসে
             p["updated"] = now_str(); save_store(STORE)
         return self._send(200, p)
 
     def do_DELETE(self):
         path = self.path.split("?")[0]
+        if path == "/api/clone-samples/master":
+            d = VOICE_DIR
+            removed = 0
+            if d.exists():
+                for f in list(d.glob("master.*")) + list(d.glob("slot-*.*")) + [d / "manifest.json"]:
+                    if f.exists():
+                        f.unlink(); removed += 1
+            return self._send(200, {"deleted": removed, "clone": clone_engine_status(),
+                                    "clone_slots": clone_status()})
         m = re.match(r"^/api/(projects|triggers|queue|publish_queue)/([\w-]+)$", path)
         if not m:
             return self._send(404, {"error": "পাওয়া যায়নি"})

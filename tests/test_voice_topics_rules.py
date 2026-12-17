@@ -70,7 +70,7 @@ def main():
               str([p.get("quality") for p in boot["projects"]]))
         # --- rules visible + applied ---
         rules = call("/api/rules")["rules"]
-        check("rules endpoint ৯টা gate", len(rules) == 9 and "Final OK" in rules[7])
+        check("rules endpoint gate", len(rules) >= 9 and any("Final OK" in r for r in rules))
         out = ask("নিয়ম দেখাও")
         check("assistant নিয়ম বলে", out["action"] == "rules" and "HOOK" in out["reply"])
         html = urllib.request.urlopen(ROOT + "/", timeout=10).read().decode()
@@ -90,7 +90,7 @@ def main():
         check("mic permission pre-check getUserMedia", "getUserMedia" in js)
         st = call("/api/status")
         check("status-এ voice+rules তথ্য", st["voice"]["spoken_reply_default"] is True
-              and len(st["rules"]) == 9)
+              and len(st["rules"]) >= 9 and "clone" in st["voice"])
         print(f"\n{sum(results)}/{len(results)} pass")
         return 0 if all(results) else 1
     finally:
