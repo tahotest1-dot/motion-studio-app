@@ -22,6 +22,7 @@ from studio_data import (STYLES, VOICE_PROFILES, VOICES, MUSIC_TRACKS, MUSICS,
     CLONE_SLOTS, CHARACTERS, BACKGROUNDS, MOUTH_STATES, character_svg)
 import audio_engine
 import voice_direction as vd
+import instructions as ins
 LOCK = threading.Lock()
 CLONE_SLOTS = vd.CLONE_SLOTS  # v9: ৮টা emotion/style reference (এক বড় sample থেকে ভাগ)
 VOICE_DIR = Path(os.environ.get("MOTION_VOICE_DIR", BASE / "data" / "voice-samples"))
@@ -49,21 +50,10 @@ RULES = [
  "Quality gate: প্রতিটা ভিডিও code দিয়ে /100 score হবে, দুর্বল হলে auto-repair হবে।",
  "Voice direction: প্রতিটা scene-এ emotion/style/গতি/বিরতি/জোর/উচ্চারণ direction বসবে; clone হলে emotion অনুযায়ী reference segment, না হলে একই direction Gemini/Google voice-এ যাবে।",
  "Clone সততা: sample থাকলেই clone চালু বলা যাবে না — clone engine (hook) যুক্ত ও test না হলে status-এ পরিষ্কার বলতে হবে।",
-]
-def quality_gate(scenes):
-    """Rules code দিয়ে যাচাই + score; create_project-এ auto-repair-এর পর ডাকা হয়।"""
-    checks = {}
-    checks["hook_first"] = bool(scenes) and scenes[0].get("type") == "hook"
-    checks["cta_last"] = bool(scenes) and scenes[-1].get("type") == "cta"
-    checks["warning_present"] = any(s.get("type") == "warning" for s in scenes)
-    checks["title_words"] = all(len(str(s.get("title","")).split()) <= 8 for s in scenes)
-    checks["sub_words"] = all(len(str(s.get("sub","")).split()) <= 12 for s in scenes)
-    checks["icon_variety"] = all(scenes[i].get("icon") != scenes[i-1].get("icon")
-                                 for i in range(1, len(scenes)))
-    checks["scene_count"] = 5 <= len(scenes) <= 220
-    checks["voice_lines"] = all(str(s.get("voice_line","")).strip() for s in scenes)
-    score = round(100 * sum(checks.values()) / max(1, len(checks)))
-    return {"score": score, "checks": checks, "passed": score >= 85}
+] + [f"Stage {i+1} {x['title']}: {x['goal']}" for i, x in enumerate(ins.all_stages())]
+def quality_gate(scenes, research=None, packaging=None, voice_score=None):
+    """v10 weighted gate: research/script/audio/voice/sync/packaging, code দিয়ে /100।"""
+    return ins.quality_report(scenes, research, packaging, voice_score)
 def repair_scenes(scenes):
     """Gate ভাঙলে নিজে ঠিক করো: hook/cta type, শব্দসীমা, icon বৈচিত্র্য, warning যোগ।"""
     if not scenes:
@@ -82,6 +72,8 @@ def repair_scenes(scenes):
     for i in range(1, len(scenes)):
         if scenes[i].get("icon") == scenes[i-1].get("icon"):
             scenes[i]["icon"] = next(x for x in ICONS if x != scenes[i]["icon"])
+    if len(scenes) >= 4 and not any("ট্রিক" in str(x.get("kicker","")) for x in scenes):
+        scenes[len(scenes)//2]["kicker"] = "আসল ট্রিক পরের ধাপে"
     return scenes
 
 # ---------- AI providers (env key থাকলেই চালু; না থাকলে সৎভাবে "key নেই") ----------
@@ -142,6 +134,7 @@ def call_provider(pid, prompt):
     raise ValueError(pid)
 
 AI_PROMPT = """তুমি বাংলা motion-graphics ভিডিওর script+scene লেখক। বিষয়: {topic}
+{instructions}
 ধরন: {kind} ({vtype}), emotion: {emotion}, দৈর্ঘ্য প্রায় {seconds} সেকেন্ড।
 STRICT GATES (একটা ভাঙলে নিজে rewrite করে তারপর উত্তর):
 1) HOOK প্রথম 3 সেকেন্ডে ফলাফল/সমস্যা+সংখ্যা/Free শব্দ, সালাম/"আজকে আমরা" নিষেধ।
@@ -230,20 +223,91 @@ def save_store(store):
 
 STORE = load_store()
 
+# ---------- v10 editable instructions: default backend-এ, Settings থেকে যোগ/বদল ----------
+# Override store-এ থাকে (settings.instruction_overrides / custom_instructions);
+# AI prompt সবসময় effective version পায়। Reset করলে default ফিরে আসে।
+def _instr_store():
+    st = STORE["settings"]
+    st.setdefault("instruction_overrides", {})
+    st.setdefault("custom_instructions", [])
+    return st
+def effective_stages():
+    st = _instr_store(); out = []
+    for sid in ins.STAGE_ORDER:
+        base = dict(ins.STAGES[sid]); ov = st["instruction_overrides"].get(sid) or {}
+        if ov.get("goal"): base["goal"] = str(ov["goal"])[:500]
+        if isinstance(ov.get("rules"), list) and ov["rules"]:
+            base["rules"] = [str(x)[:500] for x in ov["rules"] if str(x).strip()][:40]
+        extra = [c["text"] for c in st["custom_instructions"]
+                 if c.get("stage") in (sid, "all") and c.get("enabled", True)]
+        out.append({"id": sid, **base, "extra_rules": extra,
+                    "edited": bool(ov), "custom_count": len(extra)})
+    return out
+def effective_prompt_block(stage_ids):
+    eff = {x["id"]: x for x in effective_stages()}; out = []
+    for sid in stage_ids:
+        st = eff[sid]
+        out.append(f"[{st['title']}] লক্ষ্য: {st['goal']}")
+        out += [f"- {r}" for r in st["rules"]]
+        out += [f"- (তাহসানের যোগ করা নিয়ম) {r}" for r in st["extra_rules"]]
+        out.append("Gate (সব হ্যাঁ হতে হবে): " + " ".join(st["gate"]))
+        out.append("ব্যর্থ হলে: " + st["fail"])
+    return "\n".join(out)
+def save_instruction_edit(stage_id, rules=None, goal=None, reset=False):
+    if stage_id not in ins.STAGES: raise ValueError("stage নেই")
+    st = _instr_store()
+    if reset:
+        st["instruction_overrides"].pop(stage_id, None)
+    else:
+        ov = st["instruction_overrides"].setdefault(stage_id, {})
+        if rules is not None:
+            ov["rules"] = [str(x).strip()[:500] for x in rules if str(x).strip()][:40]
+        if goal is not None: ov["goal"] = str(goal).strip()[:500]
+    with LOCK: save_store(STORE)
+    return next(x for x in effective_stages() if x["id"] == stage_id)
+def add_custom_instruction(text, stage_id="all"):
+    text = str(text).strip()[:500]
+    if not text: raise ValueError("লেখা খালি")
+    if stage_id not in ins.STAGES and stage_id != "all": raise ValueError("stage নেই")
+    item = {"id": uuid.uuid4().hex[:8], "stage": stage_id, "text": text,
+            "enabled": True, "created": now_str()}
+    _instr_store()["custom_instructions"].append(item)
+    with LOCK: save_store(STORE)
+    return item
+
 def now_str():
     return datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
 
 def generate(topic, kind, vtype, emotion, seconds):
     """Rotation: ক্রম অনুযায়ী AI চেষ্টা, সব ব্যর্থ হলে template fallback + retry queue নোট।"""
     attempts = []
-    prompt = AI_PROMPT.format(topic=topic, kind=kind, vtype=vtype, emotion=emotion, seconds=seconds)
+    prompt = AI_PROMPT.format(topic=topic, kind=kind, vtype=vtype, emotion=emotion, seconds=seconds,
+        instructions=effective_prompt_block(["trending_research","viral_script","audio_script_clone","scene_icon_sync","packaging","quality_gates"]))
     for st in provider_status(STORE["settings"]["provider_order"]):
         if not st["key_set"]:
             attempts.append({"provider": st["id"], "result": "key নেই, বাদ"})
             continue
         try:
-            script, scenes = parse_ai_scenes(call_provider(st["id"], prompt))
-            attempts.append({"provider": st["id"], "result": "সফল"})
+            raw = call_provider(st["id"], prompt)
+            script, scenes = parse_ai_scenes(raw)
+            attempts.append({"provider": st["id"], "result": "draft সফল"})
+            # v10 debate: পরের keyed AI critique+rewrite, ব্যর্থ হলে draft-ই থাকবে
+            others = [x for x in provider_status(STORE["settings"]["provider_order"])
+                      if x["key_set"] and x["id"] != st["id"]]
+            if others:
+                try:
+                    crit = call_provider(others[0]["id"],
+                        "তুমি কঠোর বাংলা ভিডিও সম্পাদক। নিচের draft-কে instruction অনুযায়ী যাচাই করে "
+                        "দুর্বল scene ঠিক করে একই JSON আকারে শুধু উন্নত version দাও, অন্য কিছু নয়।\n"
+                        + effective_prompt_block(["viral_script","audio_script_clone","scene_icon_sync","quality_gates"])
+                        + "\nDraft:\n" + raw[:6000])
+                    script2, scenes2 = parse_ai_scenes(crit)
+                    if quality_gate(repair_scenes(scenes2))["score"] >= quality_gate(repair_scenes(scenes))["score"]:
+                        script, scenes = script2, scenes2
+                    attempts.append({"provider": others[0]["id"], "result": "critique সফল (debate)"})
+                except Exception as e:
+                    attempts.append({"provider": others[0]["id"],
+                                     "result": f"critique ব্যর্থ, draft রাখা: {type(e).__name__}"})
             return script, repair_scenes(scenes), st["id"], attempts, False
         except Exception as e:  # limit/error — নীরবে পরের AI
             attempts.append({"provider": st["id"], "result": f"ব্যর্থ/limit: {type(e).__name__} {getattr(e, 'code', '')}".strip()})
@@ -311,6 +375,23 @@ def sync_scenes(scenes, topic=""):
         s["image_source"] = "own-generated"
         s["layout"] = "text-image" if i % 3 == 1 else ("phone" if s["icon"] == "phone" else "text-icon")
         s["movement"] = _MOVEMENTS[i % len(_MOVEMENTS)]
+        # v10: voice_line-এর প্রতিটা বিষয় auto-detect -> visual cue (সময় ভাগসহ)
+        cues, seen_ic = [], set()
+        for icon, words in _ICON_KEYWORDS:
+            hit = next((w for w in words if w in line.lower()), None)
+            if hit and icon not in seen_ic:
+                seen_ic.add(icon)
+                cues.append({"word": hit, "icon": icon,
+                             "visual": f"{hit} বলার সময় {icon} icon বড় করে দেখাও"})
+        if not cues:
+            cues = [{"word": str(s.get("title",""))[:30], "icon": s["icon"],
+                     "visual": "title-এর বিষয় iconসহ দেখাও"}]
+        dur = float(s["seconds"])
+        for j, c in enumerate(cues):
+            c["at"] = round(dur * j / len(cues), 2)
+            c["until"] = round(dur * (j + 1) / len(cues), 2)
+        s["visual_cues"] = cues
+        s["detected_items"] = [c["word"] for c in cues]
         s["start"] = round(t, 3); t += float(s["seconds"]); s["end"] = round(t, 3)
         s["subtitle"] = line
     return scenes
@@ -376,7 +457,10 @@ def create_project(topic, kind="motion", vtype="tutorial", size="9:16", style="n
         "voice": VOICES[0], "voice_style": voice_style if voice_style in vd.VOICE_STYLES else "auto",
         "music": st.get("music_suggestion", MUSICS[0]), "music_volume": 30,
         "logo": {"text": "", "image": "", "corner": "top-right", "size": 64},
-        "ai_used": used, "ai_attempts": attempts, "source": source, "quality": quality_gate(scenes),
+        "ai_used": used, "ai_attempts": attempts, "source": source,
+        "research": ins.research_score(topic, source),
+        "packaging": ins.packaging_for(topic, scenes, seconds, vtype),
+        "instruction_stages": ins.STAGE_ORDER, "quality": quality_gate(scenes),
         "duration_seconds": seconds, "total_seconds": round(sum(x["seconds"] for x in scenes), 1),
         "render_estimate": render_estimate(seconds, size if size in SIZES else "9:16"),
         "created": now_str(), "updated": now_str(),
@@ -384,6 +468,8 @@ def create_project(topic, kind="motion", vtype="tutorial", size="9:16", style="n
     if kind == "cartoon":
         proj["cartoon"] = cartoon_plan(topic, scenes)
     vd.direct_project(proj)  # v9: প্রতিটা scene-এ emotion/pronunciation direction
+    proj["quality"] = quality_gate(scenes, proj["research"], proj["packaging"],
+                                   proj["voice_direction"]["score"])
     with LOCK:
         STORE["projects"].insert(0, proj)
         if fallback:
@@ -738,7 +824,9 @@ def fetch_trending(force=False):
                 k = _topic_key(it["title"])
                 if k and k not in seen:
                     seen.add(k)
-                    items.append({**it, "score": score_topic(it["title"], rank)})
+                    rs = ins.research_score(it["title"], src, rank)
+                    items.append({**it, "score": score_topic(it["title"], rank),
+                                  "research_score": rs["score"], "verdict": rs["verdict"]})
         except Exception:
             continue
     if items:
@@ -754,6 +842,8 @@ def pick_auto_topic():
     used = {_topic_key(t) for t in STORE.get("used_topics", [])}
     used |= {_topic_key(p.get("topic", "")) for p in STORE.get("projects", [])}
     for it in fetch_trending():
+        if it.get("research_score", 100) < 50:
+            continue  # দুর্বল বিষয় জোর করে নয় (research gate)
         title = it["title"]
         topic = title if score_topic(title) >= 5 else f"{title} — সহজ বাংলায় জানুন"
         if _topic_key(topic) not in used and _topic_key(title) not in used:
@@ -761,6 +851,7 @@ def pick_auto_topic():
                 STORE.setdefault("used_topics", []).append(topic)
                 del STORE["used_topics"][:-200]; save_store(STORE)
             return {"topic": topic, "source": it["source"], "score": it.get("score", 0),
+                    "research": ins.research_score(title, it["source"]),
                     "raw_title": title}
     for t in _EVERGREEN:
         if _topic_key(t) not in used:
@@ -1246,6 +1337,43 @@ def assistant_command(raw, confirmed=False):
         return _reply("আজকের auto বিষয় (trending থেকে, তোমাকে idea দিতে হবে না): " +
                       " · ".join(f"{x['title']} [{x['source']}, score {x['score']}]" for x in top),
                       action="topic_list", data={"topics": top})
+    if _has(t, "instruction যোগ", "নিয়ম যোগ", "instruction add"):
+        m = re.search(r"(?:যোগ করো|যোগ)[:\s]+(.+)$", str(raw))
+        text = (m.group(1).strip() if m else "")
+        if not text:
+            return _reply("কোন instruction যোগ করবো, লেখাটা বলো।", action="instruction_clarify",
+                          clarify="instruction-এর লেখা?")
+        item = add_custom_instruction(text)
+        return _reply(f"✅ Instruction যোগ হয়েছে, এখন থেকে app-এর সব AI এটা মানবে: “{item['text'][:120]}”",
+                      action="instruction_added", data={"instruction": item, "tab": "settings"})
+    if _has(t, "instruction", "ইনস্ট্রাকশন", "stage গুলো", "ধাপের নিয়ম"):
+        eff = effective_stages()
+        return _reply("App-এর AI-দের জন্য ৮ stage-এর instruction backend-এ আছে: " +
+                      " · ".join(f"{i+1}) {x['title']} ({len(x['rules'])} নিয়ম"
+                                 + (f"+{x['custom_count']} যোগ করা" if x["custom_count"] else "")
+                                 + (", বদলানো" if x["edited"] else "") + ")"
+                                 for i, x in enumerate(eff)) +
+                      "। Settings-এ গিয়ে যেকোনোটা বদলাতে/যোগ করতে পারো, বা বলো “instruction যোগ করো: …”।",
+                      action="instructions", data={"tab": "settings",
+                      "stages": [{"id": x["id"], "title": x["title"]} for x in eff]})
+    if _has(t, "packaging", "title দেখাও", "tags", "ট্যাগ", "thumbnail"):
+        if not STORE["projects"]:
+            return _reply("আগে একটা ভিডিও বানাও, তারপর title/tags/thumbnail দেখাবো।", action="packaging_none")
+        pk = STORE["projects"][0].get("packaging") or ins.packaging_for(
+            STORE["projects"][0]["topic"], STORE["projects"][0]["scenes"],
+            STORE["projects"][0].get("duration_seconds", 30))
+        return _reply(f"Title: {pk['chosen_title']}। Thumbnail লেখা: {pk['thumbnail']['text']}। "
+                      f"Tags: {', '.join(pk['tags'][:8])}। Hashtags: {' '.join(pk['hashtags'])}। "
+                      f"Pinned comment: {pk['pinned_comment']}",
+                      action="packaging", data={"packaging": pk})
+    if _has(t, "research দেখাও", "গবেষণা দেখাও", "কেন এই বিষয়"):
+        if not STORE["projects"]:
+            return _reply("আগে একটা ভিডিও বানাও, তারপর research প্রমাণ দেখাবো।", action="research_none")
+        rs = STORE["projects"][0].get("research") or ins.research_score(STORE["projects"][0]["topic"])
+        return _reply(f"Research score {rs['score']}/100 ({rs['verdict']}), source: {rs['source']}। "
+                      f"Angle: {rs['chosen_angle']}। Keyword: {rs['keyword_plan']['primary']}। "
+                      f"প্রমাণ: {rs['evidence']['note']}",
+                      action="research", data={"research": rs})
     if _has(t, "নিয়ম", "rules", "gate"):
         return _reply("Strict নিয়ম: " + " ".join(f"{i+1}) {r}" for i, r in enumerate(RULES)),
                       action="rules", data={"rules": RULES})
@@ -1282,7 +1410,7 @@ def assistant_command(raw, confirmed=False):
                     "তুমি মোশন কারিগর app-এর বন্ধুসুলভ assistant। ব্যবহারকারী সহজ বাংলায় কথা বলে, "
                     "voice transcription-এ ভুল থাকতে পারে — আসল মানেটা বুঝে নাও। "
                     "সর্বোচ্চ ৩-৪ লাইনে সহজ, স্পষ্ট বাংলায় উত্তর দাও। ভিডিও/trigger/schedule-এর "
-                    "কাজ হলে বলো শুধু বললেই তুমি করে দেবে। প্রশ্ন: " + str(raw)[:500])
+                    "কাজ হলে বলো শুধু বললেই তুমি করে দেবে। App-এর instruction মেনে চলো:\n" + effective_prompt_block(["schedule_automation","quality_gates"])[:2000] + "\nপ্রশ্ন: " + str(raw)[:500])
                 ans = re.sub(r"[*#`]", "", ans).strip()
                 if ans:
                     return _reply(ans[:900], action="ai_answer", data={"provider": pid})
@@ -1415,7 +1543,7 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"app": APP_NAME, "time_dhaka": now_str(),
                 "providers": provider_status(STORE["settings"]["provider_order"]),
                 "styles": len(STYLES), "projects": len(STORE["projects"]),
-                "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"]), "assistant": True, "assistant_defaults": _defaults(), "rules": RULES, "duration_options": DURATION_OPTIONS, "voice": {"recognition": "bn-BD", "spoken_reply_default": True, "tts": "clone-hook->gemini->google->native", "loud_normalized": True, "clone": clone_engine_status(), "voice_styles": list(vd.VOICE_STYLES)}})
+                "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"]), "assistant": True, "assistant_defaults": _defaults(), "rules": RULES, "duration_options": DURATION_OPTIONS, "voice": {"recognition": "bn-BD", "spoken_reply_default": True, "tts": "clone-hook->gemini->google->native", "loud_normalized": True, "clone": clone_engine_status(), "voice_styles": list(vd.VOICE_STYLES)}, "instructions": {"stages": len(ins.STAGE_ORDER), "custom": len(_instr_store()["custom_instructions"]), "edited": list(_instr_store()["instruction_overrides"])}})
         if path == "/api/topics":
             return self._send(200, {"topics": fetch_trending(),
                 "note": "Google Trends BD + Google News BD থেকে auto; আগের বিষয় repeat হবে না"})
@@ -1423,7 +1551,14 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"publish_queue": STORE.get("publish_queue", []),
                                     "connected": publish_connected()})
         if path == "/api/rules":
-            return self._send(200, {"rules": RULES})
+            return self._send(200, {"rules": RULES, "stages": ins.summary()})
+        if path == "/api/instructions":
+            return self._send(200, {"stages": effective_stages(),
+                "custom_instructions": _instr_store()["custom_instructions"],
+                "note": "এগুলো app-এর AI-দের instruction (backend-এ থাকে); Settings থেকে যোগ/বদল/reset করা যায়।"})
+        m = re.match(r"^/api/instructions/([\w-]+)$", path)
+        if m and m.group(1) in ins.STAGES:
+            return self._send(200, next(x for x in effective_stages() if x["id"] == m.group(1)))
         if path == "/api/clone/status":
             return self._send(200, {"clone": clone_engine_status(), "clone_slots": clone_status()})
         if path == "/api/bootstrap":
@@ -1442,6 +1577,8 @@ class H(BaseHTTPRequestHandler):
                 "favorites": STORE.get("favorites", []),
                 "projects": STORE["projects"], "triggers": STORE["triggers"], "rules": RULES,
                 "queue": STORE["queue"], "publish_queue": STORE.get("publish_queue", []),
+                "instructions": effective_stages(),
+                "custom_instructions": _instr_store()["custom_instructions"],
                 "publish_connected": publish_connected(), "settings": STORE["settings"]})
         m = re.match(r"^/api/characters/([\w-]+)\.svg$", path)
         if m:
@@ -1475,6 +1612,20 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split("?")[0]
         b = self._body()
+        if path == "/api/instructions/custom":
+            try:
+                item = add_custom_instruction(b.get("text", ""), str(b.get("stage", "all")))
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+            return self._send(201, {"instruction": item})
+        m = re.match(r"^/api/instructions/([\w-]+)$", path)
+        if m:
+            try:
+                st = save_instruction_edit(m.group(1), b.get("rules"), b.get("goal"),
+                                           bool(b.get("reset")))
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+            return self._send(200, {"stage": st})
         if path == "/api/projects":
             topic = str(b.get("topic", "")).strip()
             if not topic:
@@ -1673,6 +1824,13 @@ class H(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         path = self.path.split("?")[0]
+        m = re.match(r"^/api/instructions/custom/([\w-]+)$", path)
+        if m:
+            st = _instr_store()
+            before = len(st["custom_instructions"])
+            st["custom_instructions"] = [x for x in st["custom_instructions"] if x["id"] != m.group(1)]
+            with LOCK: save_store(STORE)
+            return self._send(200, {"deleted": before - len(st["custom_instructions"])})
         if path == "/api/clone-samples/master":
             d = VOICE_DIR
             removed = 0

@@ -72,3 +72,16 @@ python3 tests/test_phase234.py  # 24টা test (renderসহ, সময় ল�
   Engine যুক্ত না থাকলে status-এ সৎভাবে বলা হয় এবং directed Gemini/Google fallback চলে —
   sample থাকলেই clone চালু দাবি করা হয় না। বিস্তারিত: `VOICE-CHECKLIST.md`
 - Test: `python3 tests/test_v9_voice_direction.py` — 30/30
+
+## v10 — প্রতিটা stage-এর strict instruction (backend-এ, editable)
+- ৮ ধাপ: trending research (প্রফেশনাল YouTuber-এর মতো: search/tag/competitor/outlier),
+  viral script, audio script (clone direction), voice, scene/icon sync (auto-detect),
+  schedule automation, packaging (title/thumbnail/tags), quality gates (weighted /100)।
+- একমাত্র উৎস `instructions.py`; doc: `instructions/*.md`, পূর্ণ বাংলা তালিকা
+  `INSTRUCTION-LIST-BN.md` (কোন নিয়ম কোথায় রাখা/প্রয়োগ হয়সহ)।
+- Instruction app-এর AI-দের জন্য backend-এ থাকে; Settings → নিয়ম → editor থেকে
+  যোগ/বদল/reset করা যায়, assistant-কে বলেও যোগ করা যায়। বদল store-এ থাকে,
+  পরের ভিডিও থেকে AI prompt-এ যায়। Home পরিষ্কারই থাকে।
+- AI debate: draft এক AI, critique+rewrite পরের AI (key থাকলে), ভালোটাই থাকে।
+- API: `GET/POST /api/instructions`, `POST /api/instructions/<stage>`,
+  `POST /api/instructions/custom`, `DELETE /api/instructions/custom/<id>`।

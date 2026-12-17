@@ -222,6 +222,21 @@
     <button data-q="নিয়ম দেখাও">📏 নিয়ম মুখে শোনাও</button>
   </div>
   <p id="topicsNote" class="muted"></p>
+  <details id="instrEditor"><summary>✏️ AI-দের instruction যোগ/বদল করো (backend-এ থাকে)</summary>
+    <p class="muted">এগুলো app-এর ভিতরের AI-দের নিয়ম। বদলালে পরের ভিডিও থেকে নতুন নিয়মেই কাজ হবে। Reset করলে আগের নিয়ম ফিরবে।</p>
+    <label>কোন ধাপের নিয়ম</label>
+    <select id="instrStage"></select>
+    <label>নিয়মগুলো (প্রতি লাইনে একটা)</label>
+    <textarea id="instrRules" rows="8" style="width:100%"></textarea>
+    <div class="row btns">
+      <button id="instrSave">💾 নিয়ম save করো</button>
+      <button id="instrReset">↩ আগের নিয়ম ফিরিয়ে দাও</button>
+    </div>
+    <label>নতুন instruction যোগ করো</label>
+    <input id="instrNew" type="text" placeholder="যেমন: প্রতি ভিডিওতে শেষে save করতে বলো" style="width:100%">
+    <div class="row btns"><button id="instrAdd">➕ যোগ করো</button></div>
+    <ul id="instrCustom" class="rules-list"></ul>
+  </details>
 </section>
 <section class="card" data-section="voice">
   <h2>🎙 আমার clone voice</h2>

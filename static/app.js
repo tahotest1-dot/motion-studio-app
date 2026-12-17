@@ -42,7 +42,7 @@ async function load(){
   fillSelect($("size"),D.sizes,"9:16"); fillSelect($("emotion"),D.emotions);
   fillSelect($("trEmotion"),D.emotions);
   selStyle = "auto";
-  renderStyles(); renderProjects(); renderTriggers(); renderQueue(); renderProviders(); renderVoice(); renderPublish();
+  renderStyles(); renderProjects(); renderTriggers(); renderQueue(); renderProviders(); renderVoice(); renderPublish(); renderInstructions();
   if(D.projects.length) openProject(D.projects[0], false);
 }
 function showTab(name){
@@ -502,3 +502,28 @@ document.querySelectorAll("[data-q]").forEach(b=>b.onclick=()=>askAssistant(b.da
   };
 })();
 bubble("আসসালামু আলাইকুম! 🎙 চাপ দিয়ে মুখে বলো, আমি কাজ করবো।","bot");
+
+/* ---------- v10 instruction editor (Settings-এ, home পরিষ্কার) ---------- */
+function renderInstructions(){
+  const sel=$("instrStage"); if(!sel||!D.instructions) return;
+  sel.innerHTML=D.instructions.map(x=>`<option value="${x.id}">${esc(x.title)}${x.edited?" (বদলানো)":""}</option>`).join("");
+  const show=()=>{ const st=D.instructions.find(x=>x.id===sel.value);
+    if(st) $("instrRules").value=st.rules.join("\n"); };
+  sel.onchange=show; show();
+  const ul=$("instrCustom");
+  ul.innerHTML=(D.custom_instructions||[]).map(c=>
+    `<li>${esc(c.text)} <span class="muted">[${esc(c.stage)}]</span> <button data-del="${c.id}" class="danger">বাদ</button></li>`).join("");
+  ul.querySelectorAll("[data-del]").forEach(b=>b.onclick=async()=>{
+    await api(`/api/instructions/custom/${b.dataset.del}`,"DELETE"); toast("বাদ দেওয়া হয়েছে"); load(); });
+}
+$("instrSave").onclick=async()=>{
+  const rules=$("instrRules").value.split("\n").map(x=>x.trim()).filter(Boolean);
+  await api(`/api/instructions/${$("instrStage").value}`,"POST",{rules});
+  toast("✅ নিয়ম save হয়েছে — AI-রা এখন এটাই মানবে"); load(); };
+$("instrReset").onclick=async()=>{
+  await api(`/api/instructions/${$("instrStage").value}`,"POST",{reset:true});
+  toast("↩ আগের নিয়ম ফিরেছে"); load(); };
+$("instrAdd").onclick=async()=>{
+  const text=$("instrNew").value.trim(); if(!text) return toast("আগে লেখো");
+  await api("/api/instructions/custom","POST",{text,stage:$("instrStage").value});
+  $("instrNew").value=""; toast("✅ Instruction যোগ হয়েছে"); load(); };
