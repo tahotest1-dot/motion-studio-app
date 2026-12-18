@@ -1,0 +1,26 @@
+name: Extract v12
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract zip flattened
+        run: |
+          rm -rf /tmp/out && mkdir -p /tmp/out
+          unzip -o motion-studio-app-v12.zip -d /tmp/out
+          if [ -d /tmp/out/motion-studio-app ]; then SRC=/tmp/out/motion-studio-app; else SRC=$(find /tmp/out -maxdepth 1 -mindepth 1 -type d | head -1); fi
+          echo "SRC=$SRC"; ls -la "$SRC"
+          cp -a "$SRC"/. .
+          rm -f motion-studio-app-v12.zip
+          rm -rf .github/workflows/extract-v12.yml
+          ls -la
+      - name: Commit
+        run: |
+          git config user.name github-actions[bot]
+          git config user.email github-actions[bot]@users.noreply.github.com
+          git add -A
+          git commit -m "Motion Studio v12 - Gemini voice live" || echo nochange
+          git push
