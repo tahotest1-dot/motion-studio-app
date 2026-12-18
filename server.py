@@ -743,7 +743,31 @@ def run_render_job(job_id):
         job["status"] = "render চলছে…"; save_store(STORE)
     try:
         audio = build_project_audio(proj)
-        props = remotion_export(proj)
+        rdir = BASE / "data" / "renders"; rdir.mkdir(parents=True, exist_ok=True)
+        out_mp4 = rdir / f"{proj['id']}.mp4"
+        # v11 fix: app-এর ভিতরের renderer-ই প্রধান পথ। আগে শুধু Remotion ছিল,
+        # live Render server-এ remotion-template/node নেই বলে MP4 কখনোই হতো না।
+        try:
+            import builtin_render
+            builtin_render.render_mp4(proj, audio["mixed_file"], out_mp4)
+            route = "builtin (Pillow+ffmpeg)"
+        except Exception as be:
+            if not (REMOTION_DIR / "package.json").exists():
+                raise RuntimeError(f"builtin render ব্যর্থ: {be}")
+            route = f"remotion (builtin ব্যর্থ: {be})"
+            props = remotion_export(proj)
+            _remotion_render(proj, audio, props, out_mp4)
+        with LOCK:
+            proj["render"] = {"mp4": str(out_mp4), "size": proj["size"],
+                              "bytes": out_mp4.stat().st_size, "at": now_str(),
+                              "route": route, "audio_note": audio["honest_note"]}
+            job["status"] = "তৈরি — MP4 download করা যাবে"; job["mp4"] = str(out_mp4)
+            save_store(STORE)
+    except Exception as e:
+        with LOCK:
+            job["status"] = f"render ব্যর্থ: {e} — আবার চেষ্টা করা যাবে"; save_store(STORE)
+
+def _remotion_render(proj, audio, props, out_mp4):
         # mixed audio (voice+ducked music) একটাই track হিসেবে render-এ যাবে
         pub = REMOTION_DIR / "public"; pub.mkdir(parents=True, exist_ok=True)
         audio_name = f"motion-{proj['id']}.wav"
@@ -760,15 +784,6 @@ def run_render_job(job_id):
         r = subprocess.run(cmd, cwd=REMOTION_DIR, capture_output=True, text=True, timeout=900)
         if r.returncode != 0 or not out_mp4.exists():
             raise RuntimeError((r.stderr or r.stdout)[-500:])
-        with LOCK:
-            proj["render"] = {"mp4": str(out_mp4), "size": proj["size"],
-                              "bytes": out_mp4.stat().st_size, "at": now_str(),
-                              "audio_note": audio["honest_note"]}
-            job["status"] = "তৈরি — MP4 download করা যাবে"; job["mp4"] = str(out_mp4)
-            save_store(STORE)
-    except Exception as e:
-        with LOCK:
-            job["status"] = f"render ব্যর্থ: {e} — আবার চেষ্টা করা যাবে"; save_store(STORE)
 
 # ---------- Auto idea: trending থেকে বিষয় (তাহসানকে idea দিতে হবে না) ----------
 # Free signal: Google Trends BD RSS + Google News BD RSS (AI/টেক খোঁজ)। কোনো key/card লাগে না।
