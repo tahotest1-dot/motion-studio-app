@@ -1,0 +1,36 @@
+name: Extract Motion Studio v11
+"on":
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract and flatten v11 zip
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/v11-extract
+          mkdir -p /tmp/v11-extract
+          unzip -q motion-studio-app-v11.zip -d /tmp/v11-extract
+          shopt -s dotglob nullglob
+          entries=(/tmp/v11-extract/*)
+          src=/tmp/v11-extract
+          if [ "${#entries[@]}" -eq 1 ] && [ -d "${entries[0]}" ]; then
+            src="${entries[0]}"
+          fi
+          echo "Flatten source: $src"
+          ls -la "$src"
+          rm -rf "$src/.git"
+          cp -a "$src"/. ./
+          rm -f motion-studio-app-v11.zip
+          rm -f .github/workflows/extract-v11.yml
+          rmdir .github/workflows .github 2>/dev/null || true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git diff --cached --stat
+          git commit -m "Deploy Motion Studio v11 (extract zip)"
+          git push
