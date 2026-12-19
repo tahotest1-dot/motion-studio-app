@@ -1,0 +1,54 @@
+name: Extract v16
+"on":
+  push:
+    branches: [main]
+    paths: [".github/workflows/extract-v16.yml"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract v16 zip and flatten to root
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f motion-studio-app-v16.zip
+          unzip -l motion-studio-app-v16.zip
+          rm -rf /tmp/extract-v16
+          mkdir -p /tmp/extract-v16
+          unzip -o motion-studio-app-v16.zip -d /tmp/extract-v16
+          rm -rf /tmp/extract-v16/__MACOSX
+          SRC=/tmp/extract-v16
+          if [ ! -f "$SRC/server.py" ]; then
+            FOUND=$(find "$SRC" -maxdepth 3 -name server.py -print | head -n 1)
+            test -n "$FOUND"
+            SRC=$(dirname "$FOUND")
+          fi
+          echo "Flattening from: $SRC"
+          ls -la "$SRC"
+          find "$SRC" -type f | wc -l
+          rm -rf "$SRC/.git"
+          cp -a "$SRC"/. .
+          rm -rf __MACOSX
+          find . -path ./.git -prune -o -name .DS_Store -type f -print -delete || true
+          test -f server.py
+          python3 -m py_compile server.py
+          rm -rf __pycache__
+          echo "server.py check OK"
+          grep -n -i ssl server.py | head -n 50 || true
+          ls -la
+          rm -f motion-studio-app-v16.zip
+          rm -f .github/workflows/extract-v16.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 1
+          fi
+          git commit -m "Extract Motion Studio v16 SSL fix"
+          git push
