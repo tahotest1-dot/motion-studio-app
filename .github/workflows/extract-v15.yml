@@ -16,10 +16,10 @@ jobs:
           rm -rf /tmp/out && mkdir -p /tmp/out
           unzip -q motion-studio-app-v15.zip -d /tmp/out
           if [ -d /tmp/out/motion-studio-app ]; then SRC=/tmp/out/motion-studio-app; else SRC=/tmp/out; fi
-          if [ ! -f "$SRC/package.json" ]; then for d in /tmp/out/*/; do if [ -f "$d/package.json" ]; then SRC="${d%/}"; break; fi; done; fi
+          if [ ! -f "$SRC/server.py" ]; then for d in /tmp/out/*/; do if [ -f "$d/server.py" ]; then SRC="${d%/}"; break; fi; done; fi
           echo "SRC=$SRC"
           ls -la "$SRC"
-          test -f "$SRC/package.json"
+          test -f "$SRC/server.py"
           rsync -a --delete --exclude '.git' --exclude '.github' "$SRC"/ ./
           rm -f motion-studio-app-v15.zip
           rm -rf .github
