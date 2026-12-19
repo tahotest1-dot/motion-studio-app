@@ -218,7 +218,33 @@ def resolve_style(style, vtype="tutorial", kind="motion"):
         return "cartoon"
     return _STYLE_BY_VTYPE.get(vtype, "voiceover")
 
-def direct_scene(scene, style="auto", vtype="tutorial", kind="motion", index=0, total=1):
+def resolve_voice_profile(proj):
+    """Editor-এর voice profile (pitch/rate) খুঁজে বের করো: proj-এ dict
+    থাকলে সেটা, voice_pitch/voice_rate থাকলে সেটা, না হলে proj['voice']
+    নাম/id দিয়ে studio_data.VOICE_PROFILES থেকে। না পেলে None।"""
+    if not isinstance(proj, dict):
+        return None
+    prof = proj.get("voice_profile")
+    if isinstance(prof, dict) and (prof.get("pitch") or prof.get("rate")):
+        return prof
+    if proj.get("voice_pitch") or proj.get("voice_rate"):
+        return {"id": "custom", "name": "custom",
+                "pitch": proj.get("voice_pitch") or 1.0,
+                "rate": proj.get("voice_rate") or 1.0}
+    name = str(proj.get("voice") or "")
+    if name:
+        try:
+            from studio_data import VOICE_PROFILES
+            for v in VOICE_PROFILES:
+                if name in (v.get("name"), v.get("id")):
+                    return v
+        except Exception:
+            pass
+    return None
+
+
+def direct_scene(scene, style="auto", vtype="tutorial", kind="motion", index=0, total=1,
+                 voice_profile=None):
     """একটা scene-এর পূর্ণ voice direction।"""
     emotion = scene.get("emotion") or "বন্ধুসুলভ"
     if emotion not in EMOTION_DIRECTION:
@@ -233,8 +259,17 @@ def direct_scene(scene, style="auto", vtype="tutorial", kind="motion", index=0, 
     slot = ed["slot"]
     if st_id in _STYLE_SLOT and scene.get("type") not in ("hook", "cta"):
         slot = _STYLE_SLOT[st_id]
-    rate = round(ed["rate"] * st["rate"], 3)
-    pitch = round(ed["pitch"] * st["pitch"], 3)
+    # editor voice profile-এর pitch/rate সত্যিই প্রয়োগ হয় (আগে শুধু
+    # guide tone-এ pitch যেত, direction-এ profile হারিয়ে যেত)
+    prof_pitch = prof_rate = 1.0
+    if isinstance(voice_profile, dict):
+        try:
+            prof_pitch = max(0.6, min(1.6, float(voice_profile.get("pitch") or 1.0)))
+            prof_rate = max(0.7, min(1.4, float(voice_profile.get("rate") or 1.0)))
+        except (TypeError, ValueError):
+            prof_pitch = prof_rate = 1.0
+    rate = round(max(0.6, min(1.5, ed["rate"] * st["rate"] * prof_rate)), 3)
+    pitch = round(max(0.6, min(1.7, ed["pitch"] * st["pitch"] * prof_pitch)), 3)
     energy = round(min(1.0, (ed["energy"] + st["energy"]) / 2), 2)
     pause_before = ed["pause_before"] if index else 0.05
     pause_after = round((ed["pause_after"] + st["pause"]) / 2, 2)
@@ -253,6 +288,10 @@ def direct_scene(scene, style="auto", vtype="tutorial", kind="motion", index=0, 
         "reference_slot": slot, "reference_emotion": CLONE_SLOTS[slot],
         "clone_settings": dict(ed["clone"]),
         "chunks": chunks, "chunk_count": len(chunks),
+        "voice_profile": ({"id": voice_profile.get("id"),
+                           "name": voice_profile.get("name"),
+                           "pitch": prof_pitch, "rate": prof_rate}
+                          if isinstance(voice_profile, dict) else None),
         "wpm_target": round(145 * rate),
     }
 
@@ -266,9 +305,11 @@ def direct_project(proj):
             x["emotion"] = {"hook": "উৎসাহী", "warning": "সিরিয়াস",
                             "cta": "হাসিখুশি CTA"}.get(x.get("type"),
                             "অবাক" if i % 3 == 2 else "বন্ধুসুলভ")
+    profile = resolve_voice_profile(proj)
     for i, s in enumerate(scenes):
         s["voice_direction"] = direct_scene(s, style, proj.get("video_type", "tutorial"),
-                                            proj.get("kind", "motion"), i, len(scenes))
+                                            proj.get("kind", "motion"), i, len(scenes),
+                                            voice_profile=profile)
         s["subtitle"] = s["voice_direction"]["clean_text"]  # subtitle-এ tag/respelling নয়
     clean_script = " ".join(s["voice_direction"]["clean_text"] for s in scenes)
     director_script = "\n".join(
@@ -281,8 +322,9 @@ def direct_project(proj):
               "pause_after": s["voice_direction"]["pause_after"],
               "clone_settings": s["voice_direction"]["clone_settings"],
               "chunks": s["voice_direction"]["chunk_count"],
+              "voice_profile": s["voice_direction"].get("voice_profile"),
               "route_planned": "clone (hook/CTA আগে)" if s.get("type") in ("hook", "cta")
-                               else "clone/Gemini/Google — যেটা চালু",
+                               else "clone engine থাকলে clone, না হলে নির্দিষ্ট Gemini (quota শেষে অপেক্ষা, robotic নয়)",
               "route_used": None} for i, s in enumerate(scenes)]
     checks = {
         "every_scene_directed": all(s.get("voice_direction") for s in scenes) and bool(scenes),
@@ -300,9 +342,29 @@ def direct_project(proj):
         "generation_sheet": sheet, "checks": checks,
         "score": round(100 * sum(checks.values()) / len(checks)) if checks else 0,
         "note": ("Direction প্রতিটা scene-এ বসানো। Clone engine যুক্ত থাকলে reference segment + "
-                 "setting দিয়ে বলবে; না থাকলে একই direction Gemini/Google voice-এ যাবে।"),
+                 "setting দিয়ে বলবে; না থাকলে একই direction নির্দিষ্ট Gemini voice-এ যাবে "
+                 "(quota শেষ হলে অপেক্ষা, robotic fallback নয়)।"),
+        "voice_profile": profile,
+        "scene_script": clean_script,
     }
-    proj["script"] = clean_script or proj.get("script", "")
+    # User/editor-এর script overwrite নয়: আগে থেকে script থাকলে আর সেটা
+    # scene-এর voice_line জোড়া দেওয়ার থেকে আলাদা হলে সেটাই থাকে
+    # (আগে direct_project প্রতিবার scene থেকে script বানিয়ে user-এর
+    # লেখা মুছে দিত)। Voice scene-এর voice_line-ই বলবে — অমিল থাকলে
+    # সেটা record-এ সৎভাবে লেখা থাকে, চুপচাপ বদল নয়।
+    existing = str(proj.get("script") or "").strip()
+    if existing and existing != clean_script.strip():
+        proj["voice_direction"]["script_source"] = (
+            proj.get("script_source") or "user_or_existing")
+        proj["voice_direction"]["script_mismatch"] = True
+        proj["voice_direction"]["script_note"] = (
+            "তোমার দেওয়া script রাখা হয়েছে, scene থেকে বানিয়ে overwrite "
+            "করা হয়নি। Voice scene-এর voice_line বলবে — script আর "
+            "voice_line আলাদা হলে দুটো মিলিয়ে নাও।")
+    else:
+        proj["script"] = clean_script or existing
+        proj["voice_direction"]["script_source"] = "scenes"
+        proj["voice_direction"]["script_mismatch"] = False
     return proj["voice_direction"]
 
 # ---------- WAV পড়া / লেখা / বিশ্লেষণ / ভাগ ----------
@@ -403,32 +465,55 @@ def _voiced_regions(samples, sr):
             merged.append(list(reg))
     return [r for r in merged if r[1] - r[0] >= sr * 0.35]
 
-def split_sample(samples, sr, n_sections=len(SAMPLE_SECTIONS)):
-    """বড় sample-কে emotion অংশে ভাগ। অংশের মাঝের বড় বিরতিগুলোই সীমানা;
-    বিরতি কম থাকলে সমান ভাগ। ফেরত: [(start_sec, end_sec), ...] ঠিক n_sectionsটা।"""
-    total = len(samples)
-    regions = _voiced_regions(samples, sr)
-    bounds = []
+def split_sample_detailed(samples, sr, n_sections=len(SAMPLE_SECTIONS)):
+    """বড় sample-কে emotion অংশে ভাগ — সৎভাবে।
+
+    অংশের মাঝের বড় বিরতিই সীমানা। বিরতি/দৈর্ঘ্য কম হলে জোর করে
+    n_sections ভাগ বানানো হয় না (আগে সমান ভাগে কেটে ৮টা ভুয়া
+    emotion segment হতো): যতটা আসল অংশ পাওয়া যায় ততটাই ফেরত,
+    warningসহ। ফেরত dict: segments [(start,end)], warnings,
+    expected, found, voiced_seconds।"""
+    warnings = []
+    total_sec = len(samples) / sr if sr else 0
+    regions = _voiced_regions(samples, sr) if samples and sr else []
+    voiced = sum(b - a for a, b in regions) / sr if sr else 0
+    if not regions:
+        return {"segments": [], "expected": n_sections, "found": 0,
+                "voiced_seconds": 0,
+                "warnings": ["sample-এ বলা অংশ পাওয়া যায়নি — আওয়াজ খুব "
+                             "কম বা পুরোটা নীরব; জোরে, ফোন কাছে রেখে "
+                             "আবার record করো।"]}
     if len(regions) >= n_sections:
-        gaps = sorted(((regions[i+1][0] - regions[i][1], i) for i in range(len(regions) - 1)),
+        gaps = sorted(((regions[i+1][0] - regions[i][1], i)
+                       for i in range(len(regions) - 1)),
                       reverse=True)[:n_sections - 1]
         cuts = sorted(i for _, i in gaps)
-        groups, prev = [], 0
+        bounds, prev = [], 0
         for c in cuts + [len(regions) - 1]:
-            groups.append((regions[prev][0], regions[c][1])); prev = c + 1
-        bounds = groups
-    elif regions:
-        # voiced অংশগুলোকে সমান সময়ে ভাগ করে সীমানা বসাও
-        start, end = regions[0][0], regions[-1][1]
-        bounds = [(int(start + (end - start) * i / n_sections),
-                   int(start + (end - start) * (i + 1) / n_sections)) for i in range(n_sections)]
+            bounds.append((regions[prev][0], regions[c][1])); prev = c + 1
     else:
-        bounds = [(int(total * i / n_sections), int(total * (i + 1) / n_sections))
-                  for i in range(n_sections)]
+        # আসল অংশ যতটা আছে ততটাই; খুব ছোট টুকরো (<2s) পাশের অংশে জোড়া
+        bounds = [list(r) for r in regions]
+        merged = []
+        for reg in bounds:
+            if merged and (reg[1] - reg[0] < sr * 2
+                           or merged[-1][1] - merged[-1][0] < sr * 2):
+                merged[-1][1] = reg[1]
+            else:
+                merged.append(list(reg))
+        bounds = [(a, b) for a, b in merged]
+        if len(bounds) < n_sections:
+            warnings.append(
+                f"মাত্র {len(bounds)}টা অংশ পাওয়া গেছে (দরকার "
+                f"{n_sections}টা) — অংশের মাঝে ২ সেকেন্ড বিরতি দিয়ে "
+                "পুরো পড়ার script পড়লে সব emotion reference হবে। "
+                "বাকি slot খালি থাকবে, ভুয়া ভাগ বানানো হয়নি।")
+    if total_sec < 60:
+        warnings.append(f"sample ছোট ({total_sec:.0f} সেকেন্ড) — ২-৩ মিনিট "
+                        "হলে emotion ভাগ সবচেয়ে ভালো হবে।")
     out = []
     for a, b in bounds:
-        a, b = max(0, a), min(total, b)
-        # ধারের নীরবতা ছাঁটো
+        a, b = max(0, a), min(len(samples), b)
         seg = samples[a:b]
         frame = max(1, int(sr * 0.02))
         lo = 0
@@ -439,6 +524,7 @@ def split_sample(samples, sr, n_sections=len(SAMPLE_SECTIONS)):
             hi -= frame
         a, b = a + lo, a + hi
         # reference ২৫ সেকেন্ডের বেশি নয় — সবচেয়ে জোরালো জানালা নাও
+        # (কাটাছাঁট সৎ note: manifest-এ start/end আসল জায়গাই থাকে)
         max_len = int(sr * 25)
         if b - a > max_len:
             step = int(sr * 1.0)
@@ -448,8 +534,21 @@ def split_sample(samples, sr, n_sections=len(SAMPLE_SECTIONS)):
                 if r > best_rms:
                     best, best_rms = s0, r
             a, b = best, best + max_len
-        out.append((round(a / sr, 2), round(b / sr, 2)))
-    return out
+        if b - a >= sr * 1.0:  # ১ সেকেন্ডের কম reference কাজের নয়
+            out.append((round(a / sr, 2), round(b / sr, 2)))
+    if len(out) < len(bounds):
+        warnings.append("খুব ছোট অংশ বাদ গেছে (১ সেকেন্ডের কম reference "
+                        "কাজে লাগে না)।")
+    return {"segments": out, "expected": n_sections, "found": len(out),
+            "voiced_seconds": round(voiced, 1), "warnings": warnings}
+
+
+def split_sample(samples, sr, n_sections=len(SAMPLE_SECTIONS)):
+    """[(start_sec, end_sec), ...] — আসল অংশ যতটা, ততটাই (আগের মতো
+    সবসময় ঠিক n_sectionsটা নয়)। বিস্তারিত warning-এর জন্য
+    split_sample_detailed ব্যবহার করো।"""
+    return split_sample_detailed(samples, sr, n_sections)["segments"]
+
 
 def clean_segment(samples, sr):
     """Reference পরিষ্কার: DC সরানো, হালকা noise gate, loudness সমান (-18dB RMS),
@@ -473,66 +572,243 @@ def clean_segment(samples, sr):
         seg[i] *= i / fade; seg[-1-i] *= i / fade
     return seg
 
+SAMPLE_EXTS = ("wav", "mp3", "m4a", "aac", "ogg", "webm", "flac")
+SAMPLE_MAX_BYTES = 30_000_000
+SLOT_MIN_SECONDS = 3.0
+
+
+def _decode_any(data, ext, work_dir):
+    """WAV সরাসরি; অন্য format ffmpeg থাকলে convert। (samples, sr, note)"""
+    if ext == "wav":
+        try:
+            samples, sr = decode_wav_bytes(data)
+            return samples, sr, None
+        except Exception as e:
+            return None, None, f"WAV পড়া যায়নি: {e}"
+    import shutil, subprocess, tempfile
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None, None, "এই server-এ ffmpeg নেই, WAV ছাড়া auto-split হবে না"
+    with tempfile.TemporaryDirectory(dir=str(work_dir)) as td:
+        src, dst = Path(td) / f"in.{ext}", Path(td) / "out.wav"
+        src.write_bytes(data)
+        try:
+            r = subprocess.run([ffmpeg, "-y", "-v", "error", "-i", str(src),
+                                "-ac", "1", "-ar", "22050", str(dst)],
+                               capture_output=True, timeout=120)
+        except (subprocess.TimeoutExpired, OSError):
+            return None, None, "ffmpeg convert timeout/ব্যর্থ"
+        if r.returncode != 0 or not dst.exists():
+            return None, None, "ffmpeg দিয়ে convert হয়নি — fileটা আসল audio কিনা যাচাই করো"
+        try:
+            samples, sr = decode_wav_bytes(dst.read_bytes())
+            return samples, sr, None
+        except Exception as e:
+            return None, None, f"convert করা WAV পড়া যায়নি: {e}"
+
+
 def process_master_sample(data, filename, out_dir):
     """Master sample save + বিশ্লেষণ + emotion segment ভাগ + manifest।
-    WAV সরাসরি; অন্য format হলে ffmpeg থাকলে convert, না থাকলে সৎ pending।"""
+
+    Atomic: নতুন sample staging-এ তৈরি হয়; সফল হলেই পুরনো
+    master/slot/manifest বদলায়। ব্যর্থ হলে পুরনো slot নতুন master-এর
+    সঙ্গে মেশে না — আগের ভালো set-টাই থাকে (kept_previous=True),
+    আগের কিছু না থাকলে নতুন master + খালি manifest সৎ noteসহ থাকে।"""
     out_dir = Path(out_dir); out_dir.mkdir(parents=True, exist_ok=True)
-    ext = Path(filename or "sample.wav").suffix.lower().lstrip(".") or "wav"
-    if ext not in ("wav", "mp3", "m4a", "aac", "ogg", "webm", "flac"):
-        ext = "wav"
-    for old in out_dir.glob("master.*"):
-        old.unlink()
-    master = out_dir / f"master.{ext}"
-    master.write_bytes(data)
-    wav_data = data if ext == "wav" else None
-    convert_note = None
-    if wav_data is None:
-        import shutil, subprocess, tempfile
-        ffmpeg = shutil.which("ffmpeg")
-        if ffmpeg:
-            with tempfile.TemporaryDirectory() as td:
-                dst = Path(td) / "master.wav"
-                r = subprocess.run([ffmpeg, "-y", "-v", "error", "-i", str(master),
-                                    "-ac", "1", "-ar", "22050", str(dst)],
-                                   capture_output=True, timeout=120)
-                if r.returncode == 0 and dst.exists():
-                    wav_data = dst.read_bytes()
-                else:
-                    convert_note = "ffmpeg দিয়ে convert হয়নি"
-        else:
-            convert_note = "এই server-এ ffmpeg নেই, WAV ছাড়া auto-split হবে না"
-    manifest = {"master_file": master.name, "source_format": ext, "segments": [],
-                "split_done": False, "note": convert_note}
-    if wav_data:
-        try:
-            samples, sr = decode_wav_bytes(wav_data)
-        except Exception as e:
-            manifest["note"] = f"WAV পড়া যায়নি: {e}"
-            samples = None
-        if samples:
-            manifest["analysis"] = analyze_samples(samples, sr)
-            bounds = split_sample(samples, sr)
-            for i, (a, b) in enumerate(bounds):
-                seg = clean_segment(samples[int(a * sr):int(b * sr)], sr)
-                for old in out_dir.glob(f"slot-{i}.*"):
-                    old.unlink()
-                (out_dir / f"slot-{i}.wav").write_bytes(encode_wav_bytes(seg, sr))
-                manifest["segments"].append({
-                    "slot": i, "emotion": CLONE_SLOTS[i], "start": a, "end": b,
-                    "seconds": round(b - a, 1), "file": f"slot-{i}.wav",
-                    "analysis": analyze_samples(seg, sr, segment=True)})
-            manifest["split_done"] = len(manifest["segments"]) == len(SAMPLE_SECTIONS)
-            manifest["note"] = ("এক বড় sample থেকে ৮টা emotion/style reference ভাগ হয়েছে, "
-                                "প্রতিটা পরিষ্কার + loudness সমান করা।")
+    ext = Path(filename or "").suffix.lower().lstrip(".")
+    previous = read_manifest(out_dir)
+    has_previous = bool(previous and not previous.get("corrupt")
+                        and previous.get("segments"))
+
+    def fail(note):
+        if has_previous:
+            return {**previous, "split_done": False, "kept_previous": True,
+                    "note": ("নতুন sample নেওয়া হয়নি: " + note
+                             + " আগের sample/slot আগের মতোই আছে।")}
+        # আগের কিছু নেই: master রেখে দাও (আবার চেষ্টার জন্য), slot খালি
+        if ext in SAMPLE_EXTS and data:
+            for old in out_dir.glob("master.*"):
+                old.unlink()
+            (out_dir / f"master.{ext}").write_bytes(data)
+        for old in out_dir.glob("slot-*.*"):
+            old.unlink()
+        manifest = {"master_file": f"master.{ext}" if ext in SAMPLE_EXTS else None,
+                    "source_format": ext or None, "segments": [],
+                    "split_done": False, "kept_previous": False, "note": note}
+        (out_dir / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+        return manifest
+
+    if ext not in SAMPLE_EXTS:
+        return fail(f"file-এর ধরন ({ext or 'অজানা'}) চলবে না — "
+                    + "/".join(SAMPLE_EXTS) + " দাও।")
+    if not data or len(data) < 5000:
+        return fail("sample file খুব ছোট — ২-৩ মিনিটের record দাও।")
+    if len(data) > SAMPLE_MAX_BYTES:
+        return fail("sample খুব বড় (৩০MB-এর বেশি) — ছোট করে দাও।")
+    samples, sr, note = _decode_any(data, ext, out_dir)
+    if not samples:
+        return fail(note or "audio পড়া যায়নি।")
+    detail = split_sample_detailed(samples, sr)
+    if not detail["segments"]:
+        return fail(" ".join(detail["warnings"]) or "বলা অংশ পাওয়া যায়নি।")
+    # staging-এ সব তৈরি, তারপর একবারে বদল
+    import os, shutil
+    staging = out_dir / f".staging-{os.getpid()}"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    try:
+        (staging / f"master.{ext}").write_bytes(data)
+        segments = []
+        for i, (a, b) in enumerate(detail["segments"]):
+            seg = clean_segment(samples[int(a * sr):int(b * sr)], sr)
+            (staging / f"slot-{i}.wav").write_bytes(encode_wav_bytes(seg, sr))
+            segments.append({
+                "slot": i, "emotion": CLONE_SLOTS[i], "start": a, "end": b,
+                "seconds": round(b - a, 1), "file": f"slot-{i}.wav",
+                "source": "master-split",
+                "analysis": analyze_samples(seg, sr, segment=True)})
+        split_done = len(segments) == len(SAMPLE_SECTIONS)
+        manifest = {
+            "master_file": f"master.{ext}", "source_format": ext,
+            "segments": segments, "split_done": split_done,
+            "kept_previous": False,
+            "analysis": analyze_samples(samples, sr),
+            "split": {"expected": detail["expected"], "found": detail["found"],
+                      "voiced_seconds": detail["voiced_seconds"],
+                      "warnings": detail["warnings"]},
+            "emotion_mapping": "order" if split_done else "order-assumed-partial",
+            "note": ("এক বড় sample থেকে ৮টা emotion/style reference ভাগ হয়েছে, "
+                     "প্রতিটা পরিষ্কার + loudness সমান করা।" if split_done else
+                     f"মাত্র {len(segments)}/{len(SAMPLE_SECTIONS)}টা emotion "
+                     "reference হয়েছে — বাকি slot খালি। "
+                     + " ".join(detail["warnings"])),
+        }
+        (staging / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+        # swap: পুরনো master/slot/manifest সরিয়ে staging-এরগুলো বসাও
+        for old in list(out_dir.glob("master.*")) + list(out_dir.glob("slot-*.*")):
+            old.unlink()
+        for f in staging.iterdir():
+            f.replace(out_dir / f.name)
+        return manifest
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def replace_slot_sample(data, filename, out_dir, slot):
+    """একটা slot-এর sample বদল — type/size/duration/analysis যাচাইসহ।
+    ব্যর্থ হলে পুরনো slot file/manifest ছোঁয়া হয় না।
+    ফেরত {ok, error?, slot, seconds?, analysis?, manifest?}।
+    Server-এর সরাসরি slot file লেখার বদলে এটা ব্যবহার করা উচিত।"""
+    out_dir = Path(out_dir)
+    try:
+        slot = int(slot)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "slot নম্বর ঠিক নেই"}
+    if not 0 <= slot < len(CLONE_SLOTS):
+        return {"ok": False, "error": f"slot 0-{len(CLONE_SLOTS)-1}-এর মধ্যে হতে হবে"}
+    ext = Path(filename or "").suffix.lower().lstrip(".")
+    if ext not in SAMPLE_EXTS:
+        return {"ok": False, "slot": slot,
+                "error": f"file-এর ধরন ({ext or 'অজানা'}) চলবে না — "
+                         + "/".join(SAMPLE_EXTS) + " দাও"}
+    if not data or len(data) < 5000:
+        return {"ok": False, "slot": slot, "error": "sample file খুব ছোট"}
+    if len(data) > SAMPLE_MAX_BYTES:
+        return {"ok": False, "slot": slot, "error": "sample খুব বড় (৩০MB-এর বেশি)"}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest = read_manifest(out_dir)
+    if manifest and manifest.get("corrupt"):
+        return {"ok": False, "slot": slot,
+                "error": "আগের manifest নষ্ট (" + str(manifest.get("error"))
+                         + ") — আগে master sample আবার দাও, নষ্ট manifest-এর "
+                           "উপর লেখা হলো না"}
+    samples, sr, note = _decode_any(data, ext, out_dir)
+    if not samples:
+        return {"ok": False, "slot": slot, "error": note or "audio পড়া যায়নি"}
+    seconds = len(samples) / sr
+    if seconds < SLOT_MIN_SECONDS:
+        return {"ok": False, "slot": slot,
+                "error": f"slot sample মাত্র {seconds:.1f} সেকেন্ড — অন্তত "
+                         f"{SLOT_MIN_SECONDS:.0f} সেকেন্ড বলো"}
+    analysis = analyze_samples(samples, sr, segment=True)
+    if analysis.get("grade") == "খালি" or analysis.get("rms_db", -99) <= -60:
+        return {"ok": False, "slot": slot,
+                "error": "sample-এ আওয়াজ প্রায় নেই — জোরে record করো",
+                "analysis": analysis}
+    cleaned = clean_segment(samples, sr)
+    tmp = out_dir / f".slot-{slot}.tmp.wav"
+    tmp.write_bytes(encode_wav_bytes(cleaned, sr))
+    for old in out_dir.glob(f"slot-{slot}.*"):
+        if old != tmp:
+            old.unlink()
+    tmp.replace(out_dir / f"slot-{slot}.wav")
+    manifest = manifest or {"master_file": None, "segments": [],
+                            "split_done": False}
+    segments = [s for s in manifest.get("segments") or []
+                if isinstance(s, dict) and s.get("slot") != slot]
+    segments.append({"slot": slot, "emotion": CLONE_SLOTS[slot],
+                     "seconds": round(seconds, 1), "file": f"slot-{slot}.wav",
+                     "source": "manual-upload", "analysis": analysis})
+    segments.sort(key=lambda s: s.get("slot", 0))
+    manifest["segments"] = segments
+    manifest["split_done"] = len(segments) == len(SAMPLE_SECTIONS)
     (out_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
-    return manifest
+    return {"ok": True, "slot": slot, "seconds": round(seconds, 1),
+            "analysis": analysis, "manifest": manifest}
+
 
 def read_manifest(out_dir):
+    """Manifest পড়ো। না থাকলে None; নষ্ট হলে সৎ corrupt dict —
+    চুপচাপ None/খালি ধরে পুরনো তথ্য হারানো নয়।"""
     f = Path(out_dir) / "manifest.json"
-    if f.exists():
-        try:
-            return json.loads(f.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return None
+    if not f.exists():
+        return None
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+    except Exception as e:
+        return {"corrupt": True, "segments": [], "split_done": False,
+                "error": f"manifest.json পড়া যায়নি ({type(e).__name__}: {e})",
+                "note": "Voice manifest নষ্ট — master sample আবার দিলে ঠিক হবে।"}
+    if not isinstance(data, dict):
+        return {"corrupt": True, "segments": [], "split_done": False,
+                "error": "manifest.json dict নয়",
+                "note": "Voice manifest নষ্ট — master sample আবার দিলে ঠিক হবে।"}
+    return data
+
+
+def manifest_status(out_dir):
+    """Manifest + আসল file মিলিয়ে সৎ clone sample অবস্থা।"""
+    d = Path(out_dir)
+    manifest = read_manifest(d)
+    slot_files = sorted(f.name for f in d.glob("slot-*.*")) if d.exists() else []
+    master_files = sorted(f.name for f in d.glob("master.*")) if d.exists() else []
+    if manifest and manifest.get("corrupt"):
+        return {"state": "manifest_corrupt", "manifest": manifest,
+                "slot_files": slot_files, "master_files": master_files,
+                "missing_files": [], "warning": manifest.get("note")}
+    if not manifest:
+        state = "files_without_manifest" if slot_files or master_files else "no_sample"
+        return {"state": state, "manifest": None, "slot_files": slot_files,
+                "master_files": master_files, "missing_files": [],
+                "warning": ("Sample file আছে কিন্তু manifest নেই — কোনটা কোন "
+                            "emotion জানা নেই, master আবার দাও।"
+                            if state == "files_without_manifest" else None)}
+    names = []
+    if manifest.get("master_file"):
+        names.append(str(manifest["master_file"]))
+    names += [str(s["file"]) for s in manifest.get("segments") or []
+              if isinstance(s, dict) and s.get("file")]
+    missing = [n for n in names if not (d / Path(n).name).exists()]
+    present = [n for n in names if (d / Path(n).name).exists()]
+    state = "ok" if not missing else (
+        "manifest_without_files" if not present else "some_files_missing")
+    return {"state": state, "manifest": manifest, "slot_files": slot_files,
+            "master_files": master_files, "missing_files": missing,
+            "present_files": present,
+            "warning": ("Manifest আছে কিন্তু file নেই: " + ", ".join(missing)
+                        + " — sample আবার upload করতে হবে।") if missing else None}

@@ -65,8 +65,14 @@ def main():
         boot = call("/api/bootstrap")
         made_topics = [p["topic"] for p in boot["projects"] if p["id"] in made]
         check("trigger auto-pick: ২টা আলাদা বিষয়", len(set(made_topics)) == 2, str(made_topics))
-        check("সব project-এ quality gate প্রয়োগ",
-              all(p.get("quality", {}).get("score", 0) >= 85 for p in boot["projects"]),
+        # draft project-এ voice unknown (আসল voice হয়নি) — pass দাবি নয়,
+        # কিন্তু জানা stage-এ প্রায় পুরো নম্বর + hard gate ঠিক
+        check("সব project-এ quality gate প্রয়োগ (সৎ)",
+              all(p.get("quality", {}).get("hard_gates_ok")
+                  and p["quality"]["stage_scores"]["voice"] is None
+                  and not p["quality"]["passed"]
+                  and p["quality"]["score"] >= 0.9 * p["quality"]["score_max_known"]
+                  for p in boot["projects"]),
               str([p.get("quality") for p in boot["projects"]]))
         # --- rules visible + applied ---
         rules = call("/api/rules")["rules"]

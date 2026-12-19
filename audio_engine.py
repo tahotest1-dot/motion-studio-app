@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """Voice/music engine (local, key ছাড়া fallbackসহ)।
 
-সৎ কথা: key ছাড়া আসল বাংলা TTS হয় না — fallback হলো syllable-সময়ে সাজানো
-guide-voice tone, যাতে scene sync / auto-duck / lip-sync যাচাই করা যায়।
-আসল voice আসবে Gemini/Google free TTS (key বসলে) বা clone sample থেকে।
-Music নিজের synth track, license ঝামেলা নেই।"""
+সৎ কথা: guide-voice tone আসল বাংলা TTS নয় — শুধু test/sync যাচাইয়ের
+জন্য (v15 gate: quota শেষ হলে finished video-তে guide/robotic voice
+নয়, অপেক্ষা)। আসল voice নির্দিষ্ট Gemini TTS বা clone engine থেকে।
+Music নিজের synth track, license ঝামেলা নেই; track-এর scale field
+সত্যিই সুরে ব্যবহার হয়।"""
 import math, struct, wave
 from pathlib import Path
 from studio_data import MUSIC_TRACKS, EMOTION_TONE
@@ -30,11 +31,18 @@ def synth_music(track_name, seconds, out_path, volume=0.5):
     total = int(seconds * SR); samples = [0.0] * total
     if tr["bpm"]:
         beat = 60.0 / tr["bpm"]; step = beat / 2
-        chords = [[0,4,7],[5,9,12],[7,11,14],[4,7,12]]
+        # track-এর scale-ই সুরের ভিত্তি (আগে scale field পড়াই হতো না,
+        # সব track একই major chord বাজত)। Chord root scale-এর ধাপ ধরে
+        # এগোয়, melody note scale থেকেই আসে — minor track minor-ই শোনায়।
+        scale = [int(x) for x in (tr.get("scale") or [0, 4, 7, 12])]
+        roots = [scale[0], scale[min(3, len(scale) - 1)],
+                 scale[min(4, len(scale) - 1)] if len(scale) > 4 else scale[-1],
+                 scale[min(2, len(scale) - 1)]]
         t = 0.0; i = 0
         while t < seconds:
-            chord = chords[(i // 4) % len(chords)]
-            semi = chord[i % len(chord)] + (12 if i % 8 >= 6 else 0)
+            root_semi = roots[(i // 4) % len(roots)]
+            chord = [root_semi + scale[j % len(scale)] for j in (0, 2)]
+            semi = root_semi + scale[i % len(scale)] + (12 if i % 8 >= 6 else 0)
             freq = tr["root"] * (2 ** (semi / 12))
             start = int(t * SR); dur = int(step * SR * 1.8)
             for j in range(dur):
@@ -56,7 +64,7 @@ def synth_music(track_name, seconds, out_path, volume=0.5):
         samples[j] *= j / fade; samples[total-1-j] *= j / fade
     return _write_wav(out_path, samples)
 
-def synth_guide_voice(scenes, out_path, pitch=1.0):
+def synth_guide_voice(scenes, out_path, pitch=1.0, rate=1.0):
     """Scene অনুযায়ী সময় মিলিয়ে guide voice (key ছাড়া fallback)।
     প্রতি scene-এ voice_line-এর শব্দসংখ্যা অনুযায়ী syllable tone, মাঝে বিরতি।"""
     total_sec = sum(s["seconds"] for s in scenes)
@@ -65,7 +73,9 @@ def synth_guide_voice(scenes, out_path, pitch=1.0):
     for s in scenes:
         tone = EMOTION_TONE.get(s.get("emotion", "বন্ধুসুলভ"), {"rate":1.0,"pitch":1.0})
         words = max(2, len((s.get("voice_line") or s["title"]).split()))
-        usable = s["seconds"] * 0.88
+        # editor profile-এর rate: দ্রুত হলে শব্দ ঘন, ধীর হলে ফাঁক বেশি
+        eff_rate = max(0.7, min(1.4, rate * tone["rate"]))
+        usable = s["seconds"] * min(0.95, 0.88 * eff_rate)
         per = usable / words
         for wi in range(words):
             start = int((t + wi * per) * SR)
@@ -79,7 +89,7 @@ def synth_guide_voice(scenes, out_path, pitch=1.0):
                 samples[idx] += 0.5 * env * (math.sin(ph) + 0.5*math.sin(2*ph) + 0.25*math.sin(3*ph))
         plan.append({"scene_id": s.get("id"), "start": round(t,3),
                      "end": round(t + s["seconds"],3), "words": words,
-                     "rate": tone["rate"], "pitch": round(pitch*tone["pitch"],3),
+                     "rate": round(eff_rate, 3), "pitch": round(pitch*tone["pitch"],3),
                      "text": s.get("voice_line") or s["title"]})
         t += s["seconds"]
     return _write_wav(out_path, samples), plan
@@ -121,3 +131,31 @@ def rms_db(path, start=0.0, end=None):
     if not seg: return -99.0
     rms = (sum(x*x for x in seg)/len(seg))**0.5
     return round(20*math.log10(rms), 2) if rms > 0 else -99.0
+
+
+def fit_samples(samples, sr, seconds):
+    """Audio scene সময়ে বসাও, সৎ noteসহ। কাটাছাঁট লুকানো হয় না:
+    - একটু লম্বা (<=18%): হালকা গতি বাড়িয়ে মেলানো (pitch সামান্য বদলায়)
+    - অনেক লম্বা: শেষ ছাঁটা — note-এ স্পষ্ট, script ছোট করা উচিত
+    - ছোট: শেষে নীরব বিরতি যোগ
+    ফেরত (samples_22050, note)। Server-এর _fit_samples-এর বদলে এটা
+    ব্যবহার করলে note sync plan-এ যাবে।"""
+    if sr != SR and samples:
+        n = max(1, int(len(samples) * SR / sr))
+        samples = [samples[min(len(samples) - 1, int(i * sr / SR))]
+                   for i in range(n)]
+    want = max(1, int(seconds * SR))
+    if len(samples) > want:
+        ratio = len(samples) / want
+        if ratio <= 1.18:
+            return ([samples[min(len(samples) - 1, int(i * ratio))]
+                     for i in range(want)],
+                    f"হালকা গতি বাড়িয়ে scene-এ মেলানো ({ratio:.2f}x, pitch সামান্য বদলেছে)")
+        cut = (len(samples) - want) / SR
+        return (samples[:want],
+                f"লম্বা হওয়ায় শেষের {cut:.1f} সেকেন্ড ছাঁটা — script ছোট করলে ভালো")
+    if len(samples) < want:
+        pad = (want - len(samples)) / SR
+        return samples + [0.0] * (want - len(samples)), \
+            f"শেষে {pad:.1f} সেকেন্ড স্বাভাবিক বিরতি"
+    return samples, "ঠিক সময়ে"

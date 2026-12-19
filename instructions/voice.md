@@ -1,6 +1,6 @@
 # Voice — স্পষ্ট, জোরে, সঠিক উচ্চারণ
 
-**লক্ষ্য:** শুনলেই বোঝা যায়, জোরে স্পষ্ট, emotionসহ — clone হলে তাহসানের গলা, না হলে সৎ fallback।
+**লক্ষ্য:** শুনলেই বোঝা যায়, জোরে স্পষ্ট, emotionসহ — নির্দিষ্ট voice-ই চলবে; quota শেষ হলে থামবে/queue-তে অপেক্ষা, robotic voice দিয়ে finished video নয়।
 
 ## Input
 - director script+generation sheet
@@ -12,10 +12,10 @@
 - কোন scene-এ কোন route চলল তার রেকর্ড
 
 ## কঠোর নিয়ম (একটা ভাঙলেই fail)
-1. Route ক্রম: clone → Gemini TTS (directionসহ) → Google free Bangla → guide tone; একটা ব্যর্থ হলে নীরবে পরেরটা।
-2. Clone সততা: sample থাকলেই clone চালু নয় — engine যুক্ত+test না হলে status-এ পরিষ্কার 'এখন Gemini/Google, তোমার গলা নয়'।
+1. নির্দিষ্ট voice gate (v15): clone engine যুক্ত থাকলে clone, না হলে নির্দিষ্ট Gemini TTS (directionসহ, পুরো script এক request-এ যতটা পারো)। Quota/route ব্যর্থ হলে থামো ও queue-তে অপেক্ষা করো — নীরবে Google robotic voice বা guide tone দিয়ে finished video বানানো নিষেধ। Google free শুধু তাহসান নিজে Settings-এ বাছলে, guide tone শুধু test-এর জন্য।
+2. Clone সততা: sample থাকলেই clone চালু নয় — engine যুক্ত+test না হলে status-এ পরিষ্কার 'এখন Gemini voice, তোমার গলা নয়'।
 3. Clone চললে hook+CTA আগে (সবচেয়ে গুরুত্বপূর্ণ), full profile থাকলে সব scene।
-4. একটা বড় ২-৩ মিনিটের sample-ই যথেষ্ট: বিরতি দেখে ৮ emotion/style segment auto-split, noise gate, loudness সমান।
+4. একটা বড় ২-৩ মিনিটের sample: বিরতি/দৈর্ঘ্য দেখে emotion/style segment auto-split — অংশ কম পেলে কম slot-ই সৎভাবে দেখাবে, জোর করে ৮ ভাগ নয়; noise gate, loudness সমান।
 5. Sample-এর পেছনের শব্দ output-এ আসা যাবে না; নীরবতা ছাঁটা+fade বাধ্যতামূলক।
 6. আওয়াজ জোরে ও সমান (loud-normalize), clip নয়, ভেজা/দুর্বল নয়।
 7. Music voice-এর নিচে (ducking); voice ঢাকা পড়লে music কমাও।
@@ -23,8 +23,8 @@
 9. Word-by-word timing দাবি করা যাবে না যতক্ষণ প্রমাণ নেই; scene/chunk timing-ই সৎ হিসাব, lip-sync approximate।
 
 ## ধাপ
-1. Generation sheet ধরে chunk বানাও
-2. Route fallback নীরবে চালাও
+1. Generation sheet ধরে পুরো script এক request-এ voice বানাও (লম্বা হলে সবচেয়ে কম group)
+2. Quota/route ব্যর্থ হলে থামো, queue-তে অপেক্ষা ও সৎ status দাও
 3. Loudness সমান করো
 4. Music duck করে mix করো
 5. শুনে যাচাই: অস্পষ্ট chunk আবার বানাও
@@ -35,4 +35,4 @@
 - [ ] route রেকর্ড সৎ?
 - [ ] clone দাবি প্রমাণসহ?
 
-**ব্যর্থ হলে:** Voice না হলে guide tone+সৎ note দিয়ে draft এগোবে; ভুয়া 'clone হয়েছে' বলা যাবে না।
+**ব্যর্থ হলে:** Voice না হলে video থামবে/queue-তে অপেক্ষা করবে সৎ কারণসহ — robotic/guide voice দিয়ে finished video নয়, ভুয়া 'clone হয়েছে' বলা যাবে না।

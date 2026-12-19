@@ -15,7 +15,7 @@
 ## কঠোর নিয়ম (একটা ভাঙলেই fail)
 1. Trigger যত খুশি যোগ/বদল/মুছা যাবে; প্রতিটা time-এ আলাদা auto বিষয়, repeat নয়।
 2. বিষয় খালি থাকলে trending research stage নিজে বাছবে — তাহসানকে idea দিতে হবে না।
-3. AI limit শেষ হলে rotation-এ পরের AI; সব ব্যর্থ হলে template draft+retry queue — কাজ থামবে না, error দেখিয়ে আটকাবে না।
+3. Script AI limit শেষ হলে rotation-এ পরের AI; সব ব্যর্থ হলে template draft+retry queue। কিন্তু voice quota শেষ হলে নির্দিষ্ট voice বদলানো যাবে না — video queue-তে অপেক্ষা করবে, robotic voice দিয়ে শেষ করা যাবে না।
 4. তৈরি ভিডিও queue-তে যাবে; তাহসানের Final OK ছাড়া publish নয়।
 5. একবার batch approve = সব ভিডিও serial slot-এ; ঘুমিয়ে থাকলেও সময়মতো একটা করে এগোবে।
 6. YouTube/Facebook যুক্ত না থাকলে item ready হয়ে অপেক্ষা করবে — ভুয়া publish কখনো নয়; যুক্ত হলেই একই queue থেকে যাবে, আবার approve লাগবে না।

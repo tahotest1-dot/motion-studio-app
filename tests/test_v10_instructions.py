@@ -40,8 +40,14 @@ p = server.create_project("ফ্রি AI দিয়ে ভিডিও ব�
 check("project-এ research", p["research"]["score"] > 0 and p["research"]["chosen_angle"])
 check("project-এ packaging", len(p["packaging"]["titles"]) == 5 and p["packaging"]["tags"]
       and p["packaging"]["thumbnail"]["text"] and p["packaging"]["pinned_comment"])
-check("quality weighted gate pass", p["quality"]["passed"] and p["quality"]["score"] >= 85,
-      str(p["quality"]))
+# draft-এ আসল voice হয়নি: voice stage unknown, pass দাবি নয়;
+# direction audio stage-এ গোনা, জানা অংশে প্রায় পুরো নম্বর
+q = p["quality"]
+check("quality weighted gate সৎ (voice unknown)",
+      q["hard_gates_ok"] and not q["passed"]
+      and q["stage_scores"]["voice"] is None
+      and q["stage_scores"]["audio_script_clone"] == 15
+      and q["score"] >= 0.9 * q["score_max_known"], str(q))
 check("stage score ভাঙন", set(p["quality"]["stage_scores"]) >=
       {"trending_research", "viral_script", "scene_icon_sync", "packaging"})
 check("visual cue auto-detect", all(s.get("visual_cues") and s.get("detected_items")

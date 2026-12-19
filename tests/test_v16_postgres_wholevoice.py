@@ -27,16 +27,28 @@ import storage
 # আসল pg8000 wire test হয় না এখানে; backend-এর SQL/placeholder/prefix/
 # migration logic যাচাই হয়। Live Supabase-এ প্রথম deploy-এ status দেখে নিতে হবে।
 fake_db = tmp / "fake_pg.db"
+class FakeProgrammingError(Exception):
+    pass
 class FakeCursor:
+    """আসল pg8000-এর আচরণ: result-হীন statement-এ description None,
+    fetchall() ProgrammingError তোলে। আগের fake sqlite-এর মতো fetchall
+    সবসময় চলত বলে live-এর ProgrammingError ধরা পড়েনি।"""
     def __init__(self, con): self.con = con; self.cur = None
+    @property
+    def description(self):
+        return self.cur.description if self.cur else None
     def execute(self, sql, params=()):
         sql = sql.replace("%s", "?")
-        sql = sql.replace("ON CONFLICT (key) DO NOTHING", "")
-        if "motion_meta VALUES" in sql and sql.strip().upper().startswith("INSERT"):
+        sql = sql.replace('ON CONFLICT ("key") DO NOTHING', "")
+        if "motion_meta" in sql and sql.strip().upper().startswith("INSERT"):
             sql = sql.replace("INSERT INTO", "INSERT OR IGNORE INTO", 1)
         self.cur = self.con.execute(sql, params)
     def fetchall(self):
+        if self.description is None:
+            raise FakeProgrammingError("A query hasn't been issued.")
         return self.cur.fetchall()
+    def close(self):
+        pass
 class FakeCon:
     def __init__(self): self.con = sqlite3.connect(str(fake_db))
     def cursor(self): return FakeCursor(self.con)
@@ -86,6 +98,9 @@ check("Postgres না পেলে SQLite fallback + warning",
       be.status()["backend"] == "sqlite"
       and "warning" in be.status()
       and "DATABASE_URL" in be.status()["warning"], str(be.status()))
+check("fallback status-এও ssl + error ধরন আছে",
+      "ssl" in be.status() and be.status()["error"]["type"],
+      str(be.status()))
 del os.environ["DATABASE_URL"], os.environ["MOTION_DB_PATH"]
 storage._BACKEND = None; storage._FALLBACK_WARNING = None
 
@@ -197,6 +212,41 @@ finally:
         sys.modules["pg8000"] = _real_pg8000
     else:
         sys.modules.pop("pg8000", None)
+
+# pg8000 server error: ProgrammingError-এর ভেতরে dict (C/M) — warning-এ
+# SQLSTATE + message আসবে, password আসবে না, ssl field থাকবে
+class _PgProgrammingError(Exception):
+    pass
+def _server_error_connect(**kw):
+    raise _PgProgrammingError(
+        {"S": "FATAL", "C": "28P01",
+         "M": "password authentication failed for user \"postgres.x\"",
+         "F": "auth.c", "L": "481", "R": "auth_failed"})
+_fake_pg8000.connect = _server_error_connect
+sys.modules["pg8000"] = _fake_pg8000
+try:
+    storage._BACKEND = None; storage._FALLBACK_WARNING = None
+    storage._FALLBACK_EXTRA = {}
+    os.environ["DATABASE_URL"] = (
+        "postgresql://postgres.x:s3cret-pw@aws-1-ap-southeast-1."
+        "pooler.supabase.com:5432/postgres")
+    os.environ["MOTION_DB_PATH"] = str(tmp / "fallback2.db")
+    _be2 = storage.backend()
+    _st2 = _be2.status()
+    check("server error warning-এ SQLSTATE + আসল message",
+          "28P01" in _st2["warning"]
+          and "password authentication failed" in _st2["warning"]
+          and _st2["error"]["sqlstate"] == "28P01", _st2["warning"])
+    check("warning/status-এ password নেই, ssl field আছে",
+          "s3cret-pw" not in str(_st2) and _st2["ssl"] == "verified"
+          and _st2["postgres_host"].endswith("pooler.supabase.com"),
+          str(_st2))
+finally:
+    sys.modules.pop("pg8000", None)
+    os.environ.pop("DATABASE_URL", None)
+    os.environ.pop("MOTION_DB_PATH", None)
+    storage._BACKEND = None; storage._FALLBACK_WARNING = None
+    storage._FALLBACK_EXTRA = {}
 
 print(f"\n{sum(1 for _, ok in results if ok)}/{len(results)} pass")
 sys.exit(0 if all(ok for _, ok in results) else 1)

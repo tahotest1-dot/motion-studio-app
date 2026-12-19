@@ -7,8 +7,9 @@ PORT, ROOT = "8873", "http://127.0.0.1:8873"
 results = []
 def check(name, cond, detail=""):
     results.append(bool(cond)); print(("PASS " if cond else "FAIL ") + name + (f" — {detail}" if detail else ""))
-def call(path, body=None):
-    req = urllib.request.Request(ROOT + path, method="POST" if body is not None else "GET",
+def call(path, body=None, method=None):
+    req = urllib.request.Request(ROOT + path,
+        method=method or ("POST" if body is not None else "GET"),
         data=json.dumps(body).encode() if body is not None else None,
         headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=30) as r:
@@ -18,7 +19,9 @@ def ask(text, confirmed=False):
 
 def main():
     tmp = tempfile.mkdtemp()
-    env = {**os.environ, "PORT": PORT, "MOTION_DATA": f"{tmp}/store.json"}
+    env = {**os.environ, "PORT": PORT, "MOTION_DATA": f"{tmp}/store.json",
+           "MOTION_VOICE_DIR": f"{tmp}/voice",
+           "MOTION_ALLOW_GUIDE_VOICE": "1"}  # test-only guide voice, render proof-এর জন্য
     for k in list(env):
         if k.endswith("_API_KEY") or k.startswith("CLOUDFLARE"): env.pop(k)
     srv = subprocess.Popen([sys.executable, str(BASE / "server.py")], env=env,
@@ -63,6 +66,27 @@ def main():
         # publish gate
         out = ask("ভিডিওটা publish করো")
         check("publish সহজে বোঝায়, ভুয়া publish নয়", out["action"] == "publish_explain" and "যুক্ত নয়" in out["reply"])
+        # approve gate: render ছাড়া approve আটকাবে, queue খালি থাকবে
+        out = ask("সব approve করে রাত ৯টায় publish সেট করো")
+        check("approve gate render ছাড়া আটকায়",
+              out["action"] == "approve_not_ready" and out["data"]["approved"] == 0
+              and out["data"]["skipped"]
+              and call("/api/publish-queue")["publish_queue"] == [], out["reply"])
+        # আসল render (ছোট করে) + quality pass-এর পরই batch approve হবে
+        proj = call("/api/bootstrap")["projects"][0]
+        proj["scenes"] = proj["scenes"][:2]
+        for sc in proj["scenes"]: sc["seconds"] = 2.5
+        call(f"/api/projects/{proj['id']}", proj, method="PUT")
+        call(f"/api/projects/{proj['id']}/queue-render", {"run": True})
+        rendered = None
+        for _ in range(60):
+            time.sleep(2)
+            rendered = call("/api/bootstrap")["projects"][0]
+            if (rendered.get("render") or {}).get("quality", {}).get("pass"):
+                break
+        check("render+quality pass হয়েছে",
+              bool((rendered.get("render") or {}).get("quality", {}).get("pass")),
+              str((rendered.get("render") or {}).get("quality")))
         out = ask("সব approve করে রাত ৯টায় publish সেট করো")
         check("একবার batch approve serial queue", out["action"] == "publish_approved" and out["data"]["approved"] >= 1, out["reply"])
         # অজানা কথা = ভুল কাজ নয়, ছোট প্রশ্ন

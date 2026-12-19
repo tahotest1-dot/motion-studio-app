@@ -4,7 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>মোশন কারিগর</title>
-<link rel="manifest" href="/manifest.json">
+<link rel="manifest" href="/static/manifest.json">
+<meta name="theme-color" content="#0b1220">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="apple-touch-icon" href="/static/icon-192.png">
 <link rel="icon" href="/static/icon-192.png">
 <link rel="stylesheet" href="/static/style.css">
 </head>
@@ -14,7 +17,9 @@
   <h1 id="appName">মোশন কারিগর</h1>
   <div id="aiBadge" class="badge">…</div>
 </header>
-<div id="toast"></div>
+<div id="toast" role="status"></div>
+<div id="alertBanner" class="alert-banner" hidden></div>
+<div id="updateBanner" class="alert-banner update" hidden>নতুন version এসেছে। <button id="updateReloadBtn">এখন refresh করো</button></div>
 <nav id="tabs">
   <button data-tab="home" class="sel">🏠 Assistant</button>
   <button data-tab="video">🎬 ভিডিও</button>
@@ -59,12 +64,24 @@
       </select></div>
   </div>
   
-  <details><summary>Style দেখো (AI নিজে বাছে)</summary><div id="styleGrid" class="style-grid"></div></details>
+  <p id="durationEstimate" class="muted"></p>
+  <div class="row btns"><button id="topicsRefreshBtn">🔥 আজকের trending বিষয় আনো</button></div>
+  <div id="topicsList"></div>
+  <details><summary>Style দেখো (AI নিজে বাছে; খোলা project-এ click করলে সেই style বসবে, ☆ = favorite)</summary><div id="styleGrid" class="style-grid"></div>
+    <h3>নিজের style বানাও</h3>
+    <div class="row"><div><label>নাম</label><input id="csName" placeholder="আমার style"></div>
+    <div><label>পেছনের রঙ</label><input type="color" id="csBg" value="#111827"></div>
+    <div><label>দ্বিতীয় রঙ</label><input type="color" id="csBg2" value="#1e3a5f"></div>
+    <div><label>লেখার রঙ</label><input type="color" id="csText" value="#ffffff"></div>
+    <div><label>Accent</label><input type="color" id="csAccent" value="#ffd400"></div></div>
+    <button id="customStyleBtn" class="primary">＋ Style save করো</button>
+    <p class="muted">Save করা style উপরের তালিকায় আসবে; খোলা project-এ click করলে রঙ render-এ যাবে।</p>
+  </details>
   <button id="createBtn" class="primary big">🎬 এক চাপে ভিডিও বানাও</button>
   <p id="progress" class="progress"></p>
 </section>
 <section class="card" data-section="projects">
-  <h2><span class="handle">⠿</span> আমার প্রজেক্ট</h2>
+  <h2>আমার প্রজেক্ট</h2>
   <div id="projectList" class="project-list"></div>
 </section>
 <section class="card" data-section="editor">
@@ -86,7 +103,7 @@
           <button id="undoBtn">↩ Undo</button>
           <button id="redoBtn">↪ Redo</button>
         </div>
-        <p id="pvMeta" class="muted"></p>
+        <p id="pvMeta" class="muted"></p><p id="saveState" class="muted"></p><p id="renderState" class="muted"></p>
         <label>ধাপ (stage-gate)</label>
         <select id="stage">
           <option value="script">Script — OK বাকি</option>
@@ -100,7 +117,27 @@
           <button id="exportBtn">⬇ Export (scene JSON)</button>
           <button id="audioBtn">🎙 Voice+Music বানাও</button>
           <button id="renderBtn" class="primary">🎞 MP4 Render করো</button>
-          <button id="mp4Btn">⬇ MP4 Download</button>
+          <button id="mp4Btn" disabled>⬇ MP4 Download (render হলে চালু হবে)</button>
+        </div>
+        <div id="audioBox" class="audio-box">
+          <p id="audioState" class="muted">Voice+music এখনো বানানো হয়নি।</p>
+          <audio id="audioPlayer" controls preload="none" hidden></audio>
+          <div class="row btns"><button id="audioPlayBtn" disabled>▶ Voice শোনো</button>
+          <a id="audioDownloadBtn" class="chrome-link disabled-link" aria-disabled="true">⬇ Audio download</a></div>
+        </div>
+        <div id="packagingBox" class="packaging-box">
+          <h3>📦 Packaging — title / description / tags</h3>
+          <div id="pkgTitles"></div>
+          <label>Description</label><textarea id="pkgDesc" rows="4" readonly></textarea>
+          <div class="row btns"><button id="pkgCopyDesc">📋 Description copy</button>
+          <button id="pkgCopyTags">📋 Tags copy</button></div>
+          <p id="pkgTags" class="muted"></p>
+          <p id="pkgThumbText" class="muted"></p>
+          <img id="pkgThumbImg" class="thumb-img" alt="Thumbnail" hidden>
+          <div class="row btns"><a id="pkgThumbDownload" class="chrome-link" hidden download>⬇ Thumbnail download</a></div>
+          <label>Ready prompt pack</label><textarea id="pkgPromptPack" rows="5" readonly></textarea>
+          <div class="row btns"><button id="pkgCopyPrompt">📋 Prompt pack copy</button></div>
+          <p id="pkgNote" class="muted"></p>
         </div>
         
       </div>
@@ -110,7 +147,7 @@
           <div><label>Size</label><select id="edSize"></select></div>
         </div>
         <div class="row">
-          <div><label>পেছনের রঙ</label><input type="color" id="cBg"></div>
+          <div><label>পেছনের রঙ (render-এ যায়)</label><input type="color" id="cBg"></div><div><label>দ্বিতীয় রঙ</label><input type="color" id="cBg2"></div>
           <div><label>লেখার রঙ</label><input type="color" id="cText"></div>
           <div><label>Accent রঙ</label><input type="color" id="cAccent"></div>
         </div>
@@ -121,8 +158,8 @@
           <div><label>Music volume</label><input type="range" id="edMusicVol" min="0" max="100"></div>
         </div>
         <div class="row">
-          <div><label>Logo লেখা</label><input id="logoText" placeholder="যেমন: The Digital Creator"></div>
-          <div><label>Logo ছবি</label><input type="file" id="logoFile" accept="image/*"></div>
+          <div><label>Logo লেখা (preview + MP4 render-এ যাবে)</label><input id="logoText" placeholder="যেমন: The Digital Creator"></div>
+          <div><label>Logo ছবি (preview + MP4 render-এ যাবে)</label><input type="file" id="logoFile" accept="image/*"></div>
           <div><label>Logo কোণ</label>
             <select id="logoCorner"><option value="top-right">উপরে ডানে</option>
             <option value="top-left">উপরে বামে</option><option value="bottom-right">নিচে ডানে</option>
@@ -184,7 +221,7 @@
   <div id="triggerList"></div>
 </section>
 <section class="card" data-section="queue">
-  <h2><span class="handle">⠿</span> Queue — তৈরি কাজের লাইন</h2>
+  <h2>Queue — তৈরি কাজের লাইন</h2><p id="queueSummary" class="muted"></p>
   <div id="queueList"></div>
 </section>
 </div>
@@ -212,18 +249,7 @@
 </section>
 <section class="card" data-section="rules">
   <h2>📏 নিয়ম — Strict Gates (প্রতিটা ভিডিওতে প্রয়োগ হয়)</h2>
-  <ol id="rulesList" class="rules-list">
-    <li>HOOK: প্রথম ৩ সেকেন্ডে ফলাফল/সমস্যা+সংখ্যা, সালাম দিয়ে শুরু নয়।</li>
-    <li>গঠন: Hook → Promise+সৎ ফ্রি limit → নম্বরসহ step (শূন্য থেকে শেষ) → Warning → CTA+Loop।</li>
-    <li>মাঝের step-এ rehook kicker থাকবে।</li>
-    <li>শব্দসীমা: title সর্বোচ্চ ৮ শব্দ, sub সর্বোচ্চ ১২ শব্দ, সহজ বাংলা।</li>
-    <li>সততা: প্রমাণ ছাড়া “unlimited free” নয়, আসল limit warning-এ বলতে হবে।</li>
-    <li>Visual: পরপর একই icon/layout নয়, মুখে যা স্ক্রিনে তাই।</li>
-    <li>Auto idea: প্রতিদিন trending (Google Trends BD + খবর) থেকে বিষয়, আগেরটা repeat নয় — তোমাকে idea দিতে হবে না।</li>
-    <li>Publish gate: তোমার Final OK ছাড়া কিছু publish হবে না।</li>
-    <li>Quality gate: প্রতিটা ভিডিও code দিয়ে /100 score, দুর্বল হলে auto-repair।</li>
-    <li>Voice direction: প্রতি scene-এ emotion, style, গতি, বিরতি, জোর আর সঠিক উচ্চারণ — clone হলে emotion অনুযায়ী reference, না হলে একই direction অন্য voice-এ।</li>
-  </ol>
+  <ol id="rulesList" class="rules-list"><li class="muted">নিয়ম server থেকে আসছে…</li></ol>
   <div class="row btns">
     <button data-q="আজকের আইডিয়া দেখাও">💡 আজকের auto আইডিয়া দেখাও</button>
     <button data-q="নিয়ম দেখাও">📏 নিয়ম মুখে শোনাও</button>
@@ -266,13 +292,13 @@
   
 </section>
 <section class="card" data-section="ai">
-  <h2>AI অবস্থা (টেনে ক্রম সাজান)</h2>
+  <h2>AI অবস্থা (⬆⬇ বোতামে বা টেনে ক্রম সাজান)</h2><p id="storageState" class="muted"></p>
   
   <div id="providerList" class="provider-list"></div>
 </section>
 </div>
 </main>
 <script src="/static/app.js"></script>
-<script>if("serviceWorker" in navigator)navigator.serviceWorker.register("/static/sw.js").catch(()=>{});</script>
+
 </body>
 </html>

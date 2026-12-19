@@ -6,15 +6,17 @@ BASE = Path(__file__).resolve().parent.parent
 PORT, ROOT = "8879", "http://127.0.0.1:8879"
 results=[]
 def check(n,c,d=""): results.append(bool(c)); print(("PASS " if c else "FAIL ")+n+(f" — {d}" if d else ""))
-def call(path, body=None, raw=False):
-    req=urllib.request.Request(ROOT+path, method="POST" if body is not None else "GET",
+def call(path, body=None, raw=False, method=None):
+    req=urllib.request.Request(ROOT+path,
+        method=method or ("POST" if body is not None else "GET"),
         data=json.dumps(body).encode() if body is not None else None,
         headers={"Content-Type":"application/json"})
     with urllib.request.urlopen(req, timeout=60) as r:
         data=r.read(); return (data, r.headers) if raw else json.loads(data.decode())
 def ask(t, confirmed=False): return call("/api/assistant", {"text":t,"confirmed":confirmed})
 def main():
-    tmp=tempfile.mkdtemp(); env={**os.environ,"PORT":PORT,"MOTION_DATA":f"{tmp}/store.json"}
+    tmp=tempfile.mkdtemp(); env={**os.environ,"PORT":PORT,"MOTION_DATA":f"{tmp}/store.json",
+        "MOTION_VOICE_DIR":f"{tmp}/voice","MOTION_ALLOW_GUIDE_VOICE":"1"}
     for k in list(env):
         if k.endswith("_API_KEY") or k.startswith(("CLOUDFLARE","YT_","FB_")): env.pop(k)
     srv=subprocess.Popen([sys.executable,str(BASE/"server.py")],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
@@ -48,6 +50,25 @@ def main():
             check("TTS সৎ 503 fallback", e.code==503)
         # full control
         ask("ফ্রি AI নিয়ে ভিডিও বানাও"); ask("মোবাইল টিপস নিয়ে ভিডিও বানাও"); ask("বাংলা ভয়েস নিয়ে ভিডিও বানাও")
+        # approve gate: render ছাড়া ৩টার একটাও approve নয়, queue খালি
+        out=ask("সব approve করে সন্ধ্যা ৭:৩০ আর রাত ৯টায় publish সেট করো")
+        check("approve gate render ছাড়া আটকায়", out["action"]=="approve_not_ready"
+              and out["data"]["approved"]==0 and len(out["data"]["skipped"])==3
+              and call("/api/publish-queue")["publish_queue"]==[], out["reply"])
+        # ৩টাই ছোট করে আসল render + quality pass, তারপর batch approve
+        for proj in call("/api/bootstrap")["projects"]:
+            proj["scenes"]=proj["scenes"][:2]
+            for sc in proj["scenes"]: sc["seconds"]=2.5
+            call(f"/api/projects/{proj['id']}", proj, method="PUT")
+            call(f"/api/projects/{proj['id']}/queue-render", {"run":True})
+        for _ in range(90):
+            time.sleep(2)
+            projs=call("/api/bootstrap")["projects"]
+            if all((x.get("render") or {}).get("quality",{}).get("pass") for x in projs):
+                break
+        check("৩টা render+quality pass",
+              all((x.get("render") or {}).get("quality",{}).get("pass") for x in projs),
+              str([(x.get("render") or {}).get("quality") for x in projs]))
         out=ask("সব approve করে সন্ধ্যা ৭:৩০ আর রাত ৯টায় publish সেট করো")
         check("batch approve ৩টা", out["action"]=="publish_approved" and out["data"]["approved"]==3, out["reply"])
         pq=call("/api/publish-queue")["publish_queue"]

@@ -53,6 +53,15 @@ def build_styles():
     return [by[x] for x in first]+[s for s in styles if s["id"] not in first]
 
 STYLES = build_styles()
+STYLE_BY_ID = {s["id"]: s for s in STYLES}
+
+def style_by_id(style_id):
+    """72 style-এর একটা id দিয়ে; custom style এখানে নেই (সেটা store-এ,
+    server project["custom_style"] হিসেবে render-এ পাঠাবে)। Render-এ
+    style-এর আসল প্রভাব motion_design.style_to_template দিয়ে আসে:
+    palette/pattern/layout_bias/anim/transition সত্যিই বদলায়; font নাম
+    bundle-এ নেই বলে font_applied=False (শুধু title মাপের ঝোঁক)।"""
+    return STYLE_BY_ID.get(str(style_id or ""))
 
 VOICE_PROFILES = [
  {"id":"bn-friendly","name":"বাংলা বন্ধুসুলভ (Gemini/Google free)","route":"gemini-tts-or-google-free","pitch":1.0,"rate":1.0,"gender":"neutral"},

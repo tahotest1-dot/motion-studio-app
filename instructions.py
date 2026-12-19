@@ -81,7 +81,7 @@ STAGES = {
   "তাহসান voiceover শিল্পী নয় — sample থেকে শুধু গলার রং; উচ্চারণ/emotion direction শেখায়, তার ভুল কপি করা যাবে না।",
   "Emotion বৈচিত্র্য: hook=উৎসাহী, step=বন্ধুসুলভ, বিস্ময়=অবাক, warning=সিরিয়াস, CTA=হাসিখুশি; একঘেয়ে হলে auto-repair।",
   "Chunk: ১-২ বাক্য করে ভাগ; লম্বা একটানা লেখা clone-এ পাঠানো যাবে না (মান পড়ে যায়)।",
-  "প্রতি chunk-এ কোন route চলল (clone/Gemini/Google) generation sheet-এ সৎভাবে লেখা থাকবে।",
+  "কোন route চলল (clone/Gemini, বা তাহসান বাছলে Google) generation sheet-এ সৎভাবে লেখা থাকবে; quota ব্যর্থ হলে কোন route-এ আটকাল তাও লেখা থাকবে।",
   "বিরতি চিহ্ন: কমা=ছোট বিরতি, দাঁড়ি=বড় বিরতি; জোরের শব্দ আলাদা চিহ্নিত।",
   "শ্বাসের জায়গা রাখো: ১২ শব্দের বেশি একটানা বাক্য নয়।",
  ],
@@ -92,24 +92,24 @@ STAGES = {
 },
 "voice": {
  "title": "Voice — স্পষ্ট, জোরে, সঠিক উচ্চারণ",
- "goal": "শুনলেই বোঝা যায়, জোরে স্পষ্ট, emotionসহ — clone হলে তাহসানের গলা, না হলে সৎ fallback।",
+ "goal": "শুনলেই বোঝা যায়, জোরে স্পষ্ট, emotionসহ — নির্দিষ্ট voice-ই চলবে; quota শেষ হলে থামবে/queue-তে অপেক্ষা, robotic voice দিয়ে finished video নয়।",
  "inputs": ["director script+generation sheet", "clone sample/reference (থাকলে)", "clone engine hook (যুক্ত থাকলে)"],
  "outputs": ["voice audio (scene syncসহ)", "কোন scene-এ কোন route চলল তার রেকর্ড"],
  "rules": [
-  "Route ক্রম: clone → Gemini TTS (directionসহ) → Google free Bangla → guide tone; একটা ব্যর্থ হলে নীরবে পরেরটা।",
-  "Clone সততা: sample থাকলেই clone চালু নয় — engine যুক্ত+test না হলে status-এ পরিষ্কার 'এখন Gemini/Google, তোমার গলা নয়'।",
+  "নির্দিষ্ট voice gate (v15): clone engine যুক্ত থাকলে clone, না হলে নির্দিষ্ট Gemini TTS (directionসহ, পুরো script এক request-এ যতটা পারো)। Quota/route ব্যর্থ হলে থামো ও queue-তে অপেক্ষা করো — নীরবে Google robotic voice বা guide tone দিয়ে finished video বানানো নিষেধ। Google free শুধু তাহসান নিজে Settings-এ বাছলে, guide tone শুধু test-এর জন্য।",
+  "Clone সততা: sample থাকলেই clone চালু নয় — engine যুক্ত+test না হলে status-এ পরিষ্কার 'এখন Gemini voice, তোমার গলা নয়'।",
   "Clone চললে hook+CTA আগে (সবচেয়ে গুরুত্বপূর্ণ), full profile থাকলে সব scene।",
-  "একটা বড় ২-৩ মিনিটের sample-ই যথেষ্ট: বিরতি দেখে ৮ emotion/style segment auto-split, noise gate, loudness সমান।",
+  "একটা বড় ২-৩ মিনিটের sample: বিরতি/দৈর্ঘ্য দেখে emotion/style segment auto-split — অংশ কম পেলে কম slot-ই সৎভাবে দেখাবে, জোর করে ৮ ভাগ নয়; noise gate, loudness সমান।",
   "Sample-এর পেছনের শব্দ output-এ আসা যাবে না; নীরবতা ছাঁটা+fade বাধ্যতামূলক।",
   "আওয়াজ জোরে ও সমান (loud-normalize), clip নয়, ভেজা/দুর্বল নয়।",
   "Music voice-এর নিচে (ducking); voice ঢাকা পড়লে music কমাও।",
   "খারাপ chunk শুধু সেটুকু আবার বানাও, পুরো voice নয়।",
   "Word-by-word timing দাবি করা যাবে না যতক্ষণ প্রমাণ নেই; scene/chunk timing-ই সৎ হিসাব, lip-sync approximate।",
  ],
- "steps": ["Generation sheet ধরে chunk বানাও", "Route fallback নীরবে চালাও",
+ "steps": ["Generation sheet ধরে পুরো script এক request-এ voice বানাও (লম্বা হলে সবচেয়ে কম group)", "Quota/route ব্যর্থ হলে থামো, queue-তে অপেক্ষা ও সৎ status দাও",
            "Loudness সমান করো", "Music duck করে mix করো", "শুনে যাচাই: অস্পষ্ট chunk আবার বানাও"],
  "gate": ["সব scene-এর voice আছে?", "আওয়াজ জোরে+সমান?", "route রেকর্ড সৎ?", "clone দাবি প্রমাণসহ?"],
- "fail": "Voice না হলে guide tone+সৎ note দিয়ে draft এগোবে; ভুয়া 'clone হয়েছে' বলা যাবে না।",
+ "fail": "Voice না হলে video থামবে/queue-তে অপেক্ষা করবে সৎ কারণসহ — robotic/guide voice দিয়ে finished video নয়, ভুয়া 'clone হয়েছে' বলা যাবে না।",
 },
 "scene_icon_sync": {
  "title": "Scene/Icon Sync — মুখে যা, স্ক্রিনে তাই",
@@ -143,7 +143,7 @@ STAGES = {
  "rules": [
   "Trigger যত খুশি যোগ/বদল/মুছা যাবে; প্রতিটা time-এ আলাদা auto বিষয়, repeat নয়।",
   "বিষয় খালি থাকলে trending research stage নিজে বাছবে — তাহসানকে idea দিতে হবে না।",
-  "AI limit শেষ হলে rotation-এ পরের AI; সব ব্যর্থ হলে template draft+retry queue — কাজ থামবে না, error দেখিয়ে আটকাবে না।",
+  "Script AI limit শেষ হলে rotation-এ পরের AI; সব ব্যর্থ হলে template draft+retry queue। কিন্তু voice quota শেষ হলে নির্দিষ্ট voice বদলানো যাবে না — video queue-তে অপেক্ষা করবে, robotic voice দিয়ে শেষ করা যাবে না।",
   "তৈরি ভিডিও queue-তে যাবে; তাহসানের Final OK ছাড়া publish নয়।",
   "একবার batch approve = সব ভিডিও serial slot-এ; ঘুমিয়ে থাকলেও সময়মতো একটা করে এগোবে।",
   "YouTube/Facebook যুক্ত না থাকলে item ready হয়ে অপেক্ষা করবে — ভুয়া publish কখনো নয়; যুক্ত হলেই একই queue থেকে যাবে, আবার approve লাগবে না।",
@@ -191,7 +191,7 @@ STAGES = {
   "৯০+ হলে pass; ৮৫-৮৯ হলে auto-repair করে আবার score; ৮৫-এর নিচে queue-তে যাবে না, আগে ঠিক করো।",
   "কঠিন gate (একটা ভাঙলেই আটকাবে): hook প্রথমে, CTA শেষে, warning আছে, subtitle=voice, Final OK ছাড়া publish নয়, বানানো দাবি নয়।",
   "Repair মানে দুর্বল অংশ ঠিক করা, পুরো ফেলে দেওয়া নয়; repair-এর পর আবার পুরো gate।",
-  "Score-এর ভাঙন project-এ লেখা থাকবে — কোন stage কত পেল, কেন কাটল।",
+  "Score-এর ভাঙন project-এ লেখা থাকবে — কোন stage কত পেল, কেন কাটল। যে stage-এর প্রমাণ নেই (research/packaging/voice score দেওয়া হয়নি) সেটা unknown — default নম্বর বসিয়ে score বাড়ানো যাবে না, unknown থাকলে pass নয়। Audio script আর voice আলাদা প্রমাণে গুনতে হবে, এক score দুবার নয়।",
   "Template fallback draft হলেও gate চলবে; fallback বলে ছাড় নেই, তবে সৎভাবে 'fallback' লেখা থাকবে।",
   "সপ্তাহে একবার ব্যর্থ check গুলো দেখে instruction বদলাও — একই ভুল বারবার হলে নিয়মই ঠিক করো।",
  ],
@@ -328,20 +328,57 @@ def packaging_for(topic, scenes, seconds=30, vtype="tutorial"):
             "keyword_plan": kp}
 
 # ---------- Quality gates (weighted, code দিয়ে) ----------
-def quality_report(scenes, research=None, packaging=None, voice_score=None):
+PASS_MARK = 90      # একটাই pass mark: ৯০+ pass
+REPAIR_MARK = 85    # ৮৫-৮৯ auto-repair করে আবার score; নিচে queue নয়
+STAGE_WEIGHTS = {"trending_research": 10, "viral_script": 25,
+                 "audio_script_clone": 15, "voice": 15,
+                 "scene_icon_sync": 20, "packaging": 15}
+
+def _audio_script_points(scenes, audio_score):
+    """Audio script-এর আলাদা প্রমাণ: audio_score দেওয়া থাকলে সেটা,
+    না হলে scene-এর voice_direction (direction/chunk/emotion বৈচিত্র্য)
+    থেকে হিসাব। কোনোটাই না থাকলে None (unknown) — voice score দিয়ে
+    audio-র নম্বর বানানো হয় না (দ্বিগুণ গণনা বন্ধ)।"""
+    if audio_score is not None:
+        try:
+            return round(15 * max(0, min(100, float(audio_score))) / 100)
+        except (TypeError, ValueError):
+            return None
+    directed = [s for s in scenes if isinstance(s.get("voice_direction"), dict)]
+    if not directed or len(directed) != len(scenes):
+        return None
+    frac = 0.0
+    frac += 0.4 if all(s["voice_direction"].get("directed_text") for s in scenes) else 0
+    frac += 0.3 if all(s["voice_direction"].get("chunks") and
+                       all(len(c) <= 200 for c in s["voice_direction"]["chunks"])
+                       for s in scenes) else 0
+    emotions = {s["voice_direction"].get("emotion") for s in scenes}
+    frac += 0.3 if len(emotions) >= min(3, len(scenes)) else 0.15
+    return round(15 * frac)
+
+def quality_report(scenes, research=None, packaging=None, voice_score=None,
+                   audio_score=None):
+    """Weighted /100, সৎ হিসাব:
+    - pass_mark একটাই (90); 85-89 needs_repair, pass নয়।
+    - research/packaging/voice/audio-র প্রমাণ না থাকলে সেই stage
+      unknown (None) — default নম্বর বসে না, score কম থাকে, pass হয় না।
+    - audio script আর voice আলাদা প্রমাণে গোনা হয়, এক score দুবার নয়।
+      Caller-কে voice_score-এ আসল voice/audio মানের score দিতে হবে,
+      direction score নয় (সেটা audio_score)।"""
+    scenes = scenes or []
     checks = {
         "hook_first": bool(scenes) and scenes[0].get("type") == "hook",
         "cta_last": bool(scenes) and scenes[-1].get("type") == "cta",
         "warning_present": any(s.get("type") == "warning" for s in scenes),
-        "title_words": all(len(str(s.get("title", "")).split()) <= 8 for s in scenes),
-        "sub_words": all(len(str(s.get("sub", "")).split()) <= 12 for s in scenes),
+        "title_words": bool(scenes) and all(len(str(s.get("title", "")).split()) <= 8 for s in scenes),
+        "sub_words": bool(scenes) and all(len(str(s.get("sub", "")).split()) <= 12 for s in scenes),
         "icon_variety": all(scenes[i].get("icon") != scenes[i-1].get("icon")
                             for i in range(1, len(scenes))),
         "scene_count": 5 <= len(scenes) <= 220,
-        "voice_lines": all(str(s.get("voice_line", "")).strip() for s in scenes),
-        "subtitle_sync": all(s.get("subtitle", s.get("voice_line")) == s.get("voice_line")
+        "voice_lines": bool(scenes) and all(str(s.get("voice_line", "")).strip() for s in scenes),
+        "subtitle_sync": bool(scenes) and all(s.get("subtitle", s.get("voice_line")) == s.get("voice_line")
                              for s in scenes),
-        "visual_cues": all(s.get("visual_cues") for s in scenes),
+        "visual_cues": bool(scenes) and all(s.get("visual_cues") for s in scenes),
         "rehook": any("ট্রিক" in str(s.get("kicker", "")) or "পরের" in str(s.get("kicker", ""))
                       for s in scenes) or len(scenes) > 10,
     }
@@ -352,17 +389,43 @@ def quality_report(scenes, research=None, packaging=None, voice_score=None):
                         "sub_words", "rehook", "scene_count")) / 7)
     sync_pts = round(20 * sum(checks[k] for k in
                      ("icon_variety", "subtitle_sync", "visual_cues", "voice_lines")) / 4)
-    research_pts = round(10 * (research or {}).get("score", 60) / 100)
-    pack_pts = 15 if packaging and packaging.get("titles") and packaging.get("tags") \
-        and packaging.get("thumbnail", {}).get("text") else 6
-    voice_pts = round(15 * (voice_score if voice_score is not None else 80) / 100)
-    audio_pts = voice_pts  # direction score-ই audio script-এর প্রমাণ
-    # ওজন: research10 script25 audio15 voice15 sync20 packaging15 = 100
-    score = research_pts + script_pts + audio_pts + voice_pts + sync_pts + pack_pts
-    return {"score": score, "passed": bool(hard_ok and score >= 85),
-            "target": 100, "pass_mark": 90, "hard_gates_ok": hard_ok, "checks": checks,
-            "stage_scores": {"trending_research": research_pts, "viral_script": script_pts,
-                             "audio_script_clone": audio_pts, "voice": voice_pts,
-                             "scene_icon_sync": sync_pts, "packaging": pack_pts},
+    research_pts = None
+    if isinstance(research, dict) and research.get("score") is not None:
+        try:
+            research_pts = round(10 * max(0, min(100, float(research["score"]))) / 100)
+        except (TypeError, ValueError):
+            research_pts = None
+    pack_pts = None
+    if isinstance(packaging, dict) and packaging:
+        got = sum(bool(x) for x in (
+            packaging.get("titles"), packaging.get("tags"),
+            (packaging.get("thumbnail") or {}).get("text")
+            if isinstance(packaging.get("thumbnail"), dict) else None,
+            packaging.get("description"), packaging.get("pinned_comment")))
+        pack_pts = round(15 * got / 5)
+    voice_pts = None
+    if voice_score is not None:
+        try:
+            voice_pts = round(15 * max(0, min(100, float(voice_score))) / 100)
+        except (TypeError, ValueError):
+            voice_pts = None
+    audio_pts = _audio_script_points(scenes, audio_score)
+    stage_scores = {"trending_research": research_pts, "viral_script": script_pts,
+                    "audio_script_clone": audio_pts, "voice": voice_pts,
+                    "scene_icon_sync": sync_pts, "packaging": pack_pts}
+    unknown = [k for k, v in stage_scores.items() if v is None]
+    score = sum(v for v in stage_scores.values() if v is not None)
+    score_max_known = sum(STAGE_WEIGHTS[k] for k, v in stage_scores.items()
+                          if v is not None)
+    passed = bool(hard_ok and not unknown and score >= PASS_MARK)
+    return {"score": score, "passed": passed,
+            "target": 100, "pass_mark": PASS_MARK, "repair_mark": REPAIR_MARK,
+            "needs_repair": bool(hard_ok and REPAIR_MARK <= score < PASS_MARK),
+            "hard_gates_ok": hard_ok, "checks": checks,
+            "stage_scores": stage_scores, "stage_weights": dict(STAGE_WEIGHTS),
+            "unknown_stages": unknown, "score_max_known": score_max_known,
             "failed": [k for k, v in checks.items() if not v],
-            "note": "৯০+ লক্ষ্য; ৮৫-৮৯ auto-repair-এর পর চলবে, কঠিন gate ভাঙলে আটকাবে।"}
+            "note": ("৯০+ pass; ৮৫-৮৯ auto-repair করে আবার score, pass নয়; "
+                     "৮৫-এর নিচে queue নয়। প্রমাণ না থাকা stage unknown — "
+                     "default নম্বর বসে না, unknown থাকলে pass হয় না।"
+                     + (f" Unknown: {', '.join(unknown)}।" if unknown else ""))}

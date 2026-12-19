@@ -7,7 +7,7 @@ AI: Gemini -> Groq -> OpenRouter -> Z.AI -> Cloudflare rotation (env key থা�
 সব limit শেষ / key না থাকলে template fallback দিয়ে draft + queue-তে retry — কাজ থামবে না।
 কোনো আসল key এই code-এ নেই; সব env থেকে পড়ে।
 """
-import base64, html as _html, json, os, re, shutil, subprocess, threading, time, urllib.request, urllib.error, urllib.parse, uuid
+import base64, copy, html as _html, json, os, re, shutil, subprocess, sys, threading, time, urllib.request, urllib.error, urllib.parse, uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,6 +27,8 @@ import motion_design as md  # v14: ১০ template + ৪৫ icon + মিথ্�
 import quality  # v15: render-পরের quality gate
 import storage  # v16: DATABASE_URL থাকলে Postgres, না হলে SQLite
 import queue_engine as qe  # v16: queue retry/DLQ/alert (একটা আটকালে বাকি চলবে)
+import truth_check as tc  # v17: script truth gate + topic gate + rotation fix
+import drive_sync as ds  # v17: তৈরি video Drive sync queue (credential না থাকলে waiting)
 LOCK = threading.Lock()
 RENDER_LOCK = threading.Lock()  # free server: একটা করে render, parallel নয়
 CLONE_SLOTS = vd.CLONE_SLOTS  # v9: ৮টা emotion/style reference (এক বড় sample থেকে ভাগ)
@@ -37,6 +39,12 @@ APP_NAME = os.environ.get("APP_NAME", "মোশন কারিগর")  # plac
 # ---------- ৭২টা style (studio_data.py, নিজের design) ----------
 STYLE_BY_ID = {s["id"]: s for s in STYLES}
 SIZES = {"9:16": [1080, 1920], "16:9": [1920, 1080], "1:1": [1080, 1080], "4:5": [1080, 1350]}
+# v17 সৎ resolution: builtin renderer আসলে এই মাপে render করে (1080p নয়);
+# SIZES শুধু Remotion export-এর canvas। Status-এ দুটোই আলাদা করে বলা হয়।
+RENDER_SIZES = {"9:16": [540, 960], "16:9": [960, 540], "1:1": [720, 720], "4:5": [720, 900]}
+PUBLISHER_IMPLEMENTED = False  # token থাকলেও আসল upload code নেই — fake done নয়
+AUTH_WARNING = ("login/licence এখনো নেই — এই server link যার কাছে আছে সে-ই "
+                "ব্যবহার করতে পারবে; ব্যক্তিগত তথ্য/secret এখানে রাখো না।")
 EMOTIONS = ["উৎসাহী", "বন্ধুসুলভ", "অবাক", "সিরিয়াস", "হাসিখুশি CTA"]
 VIDEO_TYPES = ["tutorial", "news", "list", "documentary", "phone-review", "advertising", "story"]
 LAYOUTS = ["text", "text-icon", "text-image", "chart", "phone"]
@@ -59,9 +67,13 @@ RULES = [
  "Voice direction: প্রতিটা scene-এ emotion/style/গতি/বিরতি/জোর/উচ্চারণ direction বসবে; clone হলে emotion অনুযায়ী reference segment, না হলে একই direction Gemini/Google voice-এ যাবে।",
  "Clone সততা: sample থাকলেই clone চালু বলা যাবে না — clone engine (hook) যুক্ত ও test না হলে status-এ পরিষ্কার বলতে হবে।",
 ] + [f"Stage {i+1} {x['title']}: {x['goal']}" for i, x in enumerate(ins.all_stages())]
-def quality_gate(scenes, research=None, packaging=None, voice_score=None):
-    """v10 weighted gate: research/script/audio/voice/sync/packaging, code দিয়ে /100।"""
-    return ins.quality_report(scenes, research, packaging, voice_score)
+def quality_gate(scenes, research=None, packaging=None, voice_score=None,
+                 audio_score=None):
+    """v10 weighted gate: research/script/audio/voice/sync/packaging, code দিয়ে /100।
+    Direction score = audio_score (audio script-এর প্রমাণ); voice_score শুধু
+    আসল voice তৈরি হওয়ার পর তার মাপা মান — এক score দুবার গোনা নয়।"""
+    return ins.quality_report(scenes, research, packaging, voice_score,
+                              audio_score=audio_score)
 def repair_scenes(scenes):
     """Gate ভাঙলে নিজে ঠিক করো: hook/cta type, শব্দসীমা, icon বৈচিত্র্য, warning যোগ।"""
     if not scenes:
@@ -91,8 +103,8 @@ def repair_scenes(scenes):
         if s.get("type") == "warning" and not md.has_honest_limit(s.get("voice_line", "")):
             s["voice_line"] = (str(s.get("voice_line", "")).rstrip() + " " + md.HONEST_LIMIT_LINE).strip()
     for i in range(1, len(scenes)):
-        if scenes[i].get("icon") == scenes[i-1].get("icon"):
-            scenes[i]["icon"] = md.next_icon(scenes[i]["icon"], scenes[i-1]["icon"])
+        # v17: next_icon ঘূর্ণন নয় — icon ঠিক হবে sync_scenes-এর icon gate-এ
+        # (বিষয়ের প্রমাণ দেখে), যেকোনো পরের icon বসিয়ে নয়।
         if scenes[i].get("template") and scenes[i]["template"] == scenes[i-1].get("template"):
             scenes[i]["template"] = None  # sync/render নিজে আলাদা বাছবে
     if len(scenes) >= 4 and not any("ট্রিক" in str(x.get("kicker","")) for x in scenes):
@@ -109,52 +121,57 @@ PROVIDERS = [
 ]
 
 def provider_status(order=None):
+    """Rotation ক্রম নিরাপদ: অজানা/duplicate id crash নয় (truth_check)।"""
+    known = [p["id"] for p in PROVIDERS]
+    by_id = {p["id"]: p for p in PROVIDERS}
     out = []
-    for pid in (order or [p["id"] for p in PROVIDERS]):
-        p = next(x for x in PROVIDERS if x["id"] == pid)
-        key = os.environ.get(p["env"], "").strip()
+    for pid in tc.rotation_order(order, known):
+        p = by_id[pid]
+        key = os.environ.get(p["env"], "").strip().strip('"').strip("'").strip()
         extra_ok = True
         if pid == "cloudflare":
             extra_ok = bool(os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip())
+        key_set = bool(key) and extra_ok
         out.append({"id": pid, "name": p["name"], "env": p["env"],
-                    "key_set": bool(key) and extra_ok,
-                    "note": "চালু" if (key and extra_ok) else "key নেই — key এলে চালু হবে"})
+                    "key_set": key_set,
+                    # সৎ: key থাকা মানেই চালু প্রমাণ নয়, আসল call-এ যাচাই হবে
+                    "note": ("key আছে — আসল call-এ যাচাই হবে" if key_set
+                             else "key নেই — key এলে চেষ্টা হবে")})
     return out
+
+def _provider_order():
+    return tc.rotation_order((STORE.get("settings") or {}).get("provider_order"),
+                             [p["id"] for p in PROVIDERS])
+
+def _keyed_providers(order=None):
+    return [x for x in provider_status(order or _provider_order()) if x["key_set"]]
+
+class HttpJsonError(RuntimeError):
+    """HTTP error, codeসহ (key কখনো নয়) — quota/model/key আলাদা বোঝা যায়।"""
+    def __init__(self, code, message=""):
+        super().__init__(f"HTTP {code} {message}".strip()[:300])
+        self.code = code
 
 def _http_json(url, payload, headers, timeout=45):
     req = urllib.request.Request(url, data=json.dumps(payload).encode(),
                                  headers={"Content-Type": "application/json", "User-Agent": "MotionKarigor/1.0", **headers})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read(2000).decode("utf-8", "ignore")
+        except Exception:
+            pass
+        # body-তে quota/model কারণ থাকতে পারে; key থাকে না (header-এ ছিল)
+        raise HttpJsonError(e.code, re.sub(r"\s+", " ", body)[:200]) from None
 
 def call_provider(pid, prompt):
-    """একটা provider ডাকো; সফল হলে text, ব্যর্থ/limit হলে exception (rotation পরেরটায় যাবে)।"""
-    if pid == "gemini":
-        key = os.environ["GEMINI_API_KEY"].strip().strip('"').strip("'").strip()
-        model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-        d = _http_json(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                       {"contents": [{"parts": [{"text": prompt}]}]}, {"x-goog-api-key": key})
-        return d["candidates"][0]["content"]["parts"][0]["text"]
-    if pid in ("groq", "openrouter", "zai"):
-        cfg = {
-            "groq": ("https://api.groq.com/openai/v1/chat/completions", "GROQ_API_KEY",
-                     os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")),
-            "openrouter": ("https://openrouter.ai/api/v1/chat/completions", "OPENROUTER_API_KEY",
-                           os.environ.get("OPENROUTER_MODEL", "openrouter/free")),
-            "zai": ("https://api.z.ai/api/paas/v4/chat/completions", "ZAI_API_KEY",
-                    os.environ.get("ZAI_MODEL", "glm-4.7-flash")),
-        }[pid]
-        d = _http_json(cfg[0], {"model": cfg[2], "messages": [{"role": "user", "content": prompt}]},
-                       {"Authorization": f"Bearer {os.environ[cfg[1]]}"})
-        return d["choices"][0]["message"]["content"]
-    if pid == "cloudflare":
-        acc = os.environ["CLOUDFLARE_ACCOUNT_ID"]; tok = os.environ["CLOUDFLARE_API_TOKEN"]
-        model = os.environ.get("CLOUDFLARE_MODEL", "@cf/meta/llama-3.3-70b-instruct-fp8-fast")
-        d = _http_json(f"https://api.cloudflare.com/client/v4/accounts/{acc}/ai/run/{model}",
-                       {"messages": [{"role": "user", "content": prompt}]},
-                       {"Authorization": f"Bearer {tok}"})
-        return d["result"]["response"]
-    raise ValueError(pid)
+    """একটা provider ডাকো (truth_check.call_provider_fixed: key পরিষ্কার,
+    সব text part, error-এ আসল কারণ)। ব্যর্থ হলে ProviderError, rotation
+    পরেরটায় যাবে। Test-এ এই নামটাই monkeypatch করা যায়।"""
+    return tc.call_provider_fixed(pid, prompt)
 
 AI_PROMPT = """তুমি বাংলা motion-graphics ভিডিওর script+scene লেখক। বিষয়: {topic}
 {instructions}
@@ -202,9 +219,8 @@ def parse_ai_scenes(text):
     for c in clean:  # v14: মিথ্যা দাবি code-এই বদলে সৎ লেখা
         for field in ("kicker", "title", "sub", "voice_line"):
             c[field], _h = md.sanitize_claims(c[field])
-    for i in range(1, len(clean)):  # পরপর একই icon/layout/template নয়
-        if clean[i]["icon"] == clean[i-1]["icon"]:
-            clean[i]["icon"] = md.next_icon(clean[i]["icon"], clean[i-1]["icon"])
+    for i in range(1, len(clean)):  # পরপর একই layout/template নয়;
+        # icon-এর পরপর-একই সমস্যা sync_scenes-এর icon gate প্রমাণ দেখে ঠিক করবে
         if clean[i]["layout"] == clean[i-1]["layout"]:
             clean[i]["layout"] = next(x for x in LAYOUTS if x != clean[i]["layout"])
         if clean[i].get("template") and clean[i]["template"] == clean[i-1].get("template"):
@@ -217,7 +233,9 @@ def template_fallback(topic, kind, vtype, emotion, seconds):
     t = topic.strip() or "নতুন বিষয়"
     rows = [
         ("hook", "থামুন, এটা দেখুন!", f"{t}", "শুরু থেকে শেষ পর্যন্ত সহজ বাংলায়", "bolt"),
-        ("point", "প্রথম ধাপ", "কোথা থেকে শুরু করবেন", "ফ্রি উপায়ে, টাকা ছাড়াই শুরু", "check"),
+        # v17: fallback-এর নিজের লেখায় শক্ত দাবি (ফ্রি/টাকা) নয় — source ছাড়া
+        # truth gate সেটা বাদ দিলে draft অকারণে ভাঙত। সৎ limit warning-এ থাকবে।
+        ("point", "প্রথম ধাপ", "কোথা থেকে শুরু করবেন", "সহজ উপায়ে শুরু করুন", "check"),
         ("point", "দ্বিতীয় ধাপ", "ধাপে ধাপে করে দেখুন", "কোন বাটনে কী হবে, সব পরিষ্কার", "star"),
         ("point", "মনে রাখুন", "সাধারণ ভুল এড়িয়ে চলুন", "এই জায়গাটায় সবাই আটকে যায়", "shield"),
         ("cta", "এখনই শুরু করুন", "আজই নিজে চেষ্টা করুন", "ভালো লাগলে follow/subscribe করুন", "bell"),
@@ -229,29 +247,53 @@ def template_fallback(topic, kind, vtype, emotion, seconds):
     return script, scenes
 
 # ---------- Store ----------
+STORE_LOAD_ERROR = None
+STORE_SAVE_ERROR = None
+
 def default_store():
-    return {"projects": [], "triggers": [], "queue": [], "custom_styles": [], "favorites": [],
+    return {"projects": [], "triggers": [], "queue": [], "publish_queue": [],
+            "drive_queue": [], "custom_styles": [], "favorites": [],
+            "used_topics": [], "assistant_log": [],
             "settings": {"provider_order": [p["id"] for p in PROVIDERS],
                          "fixed_voice": "gemini",  # v15: নির্দিষ্ট voice, চুপচাপ বদল নয়
                          "style_order": [s["id"] for s in STYLES],
                          "section_order": ["new", "projects", "editor", "voice", "triggers", "queue", "ai"]}}
 
 def load_store():
-    # v15: SQLite থেকে; পুরনো data/store.json থাকলে প্রথমবার migrate হয়
-    # (storage.backend())। DB খালি হলে default।
+    # v15: SQLite/Postgres থেকে; পুরনো data/store.json থাকলে প্রথমবার migrate হয়
+    # (storage.backend())। DB খালি হলে default। Load ব্যর্থ হলে খালি store
+    # দেখানো হলেও save storage-ই আটকাবে (data overwrite নয়) + warning থাকবে।
+    global STORE_LOAD_ERROR
     try:
         d = storage.backend().load()
-    except Exception:
+        STORE_LOAD_ERROR = None
+    except Exception as e:
+        STORE_LOAD_ERROR = f"{type(e).__name__}: {e}"[:300]
         d = None
     if isinstance(d, dict):
         base = default_store(); base.update(d)
-        base["settings"] = {**default_store()["settings"], **d.get("settings", {})}
+        base["settings"] = {**default_store()["settings"], **(d.get("settings") or {})}
+        for k, v in default_store().items():
+            if not isinstance(base.get(k), type(v)):
+                base[k] = v
         return base
     return default_store()
 
 def save_store(store):
-    # v15: এক transaction-এ SQLite-এ; memory/file-এ অর্ধেক লেখা নয়।
-    storage.backend().save(store)
+    """এক transaction-এ save। Load ব্যর্থ/conflict হলে storage save
+    আটকায় (data overwrite নয়) — সেই StorageLoadError/Conflict এখানে
+    ধরা হয়: endpoint crash নয়, কিন্তু চুপচাপ সফলও নয়; কারণটা
+    STORE_SAVE_ERROR-এ থাকে, status/bootstrap-এর storage warning-এ
+    সৎভাবে দেখায়। Return True/False।"""
+    global STORE_SAVE_ERROR
+    try:
+        storage.backend().save(store)
+    except (storage.StorageLoadError, storage.StorageConflictError) as e:
+        STORE_SAVE_ERROR = f"{type(e).__name__}: {e}"[:300]
+        print(f"[storage] save আটকানো: {STORE_SAVE_ERROR}", file=sys.stderr)
+        return False
+    STORE_SAVE_ERROR = None
+    return True
 
 def sync_voice_metadata():
     """Voice sample metadata (manifest + slot অবস্থা) DB-তে রাখো; audio
@@ -333,13 +375,107 @@ def add_custom_instruction(text, stage_id="all"):
 def now_str():
     return datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
 
-def generate(topic, kind, vtype, emotion, seconds):
-    """Rotation: ক্রম অনুযায়ী AI চেষ্টা, সব ব্যর্থ হলে template fallback + retry queue নোট।"""
+def _source_records(sources=None, research=None, topic_info=None):
+    """Truth gate-এর source তালিকা: RSS/trending link + research evidence link।
+    Return [{"url","title","snippet"}] (duplicate ছাড়া, শুধু http/https)।"""
+    out, seen = [], set()
+    def take(v, title="", snippet=""):
+        if isinstance(v, str):
+            v = v.strip()
+            if v.startswith(("http://", "https://")) and v not in seen:
+                seen.add(v); out.append({"url": v, "title": title, "snippet": snippet})
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                take(x, title, snippet)
+        elif isinstance(v, dict):
+            take(v.get("url") or v.get("link") or v.get("href"),
+                 str(v.get("title") or title), str(v.get("snippet") or v.get("text") or snippet))
+            for k in ("urls", "links", "evidence_links", "evidence"):
+                take(v.get(k), title, snippet)
+    take(sources)
+    if isinstance(research, dict):
+        take(research.get("evidence"))
+        for k in ("url", "link", "urls", "links", "evidence_links"):
+            take(research.get(k))
+    if isinstance(topic_info, dict):
+        take(topic_info.get("url") or topic_info.get("link"))
+        take(topic_info.get("evidence_links"))
+        take(topic_info.get("evidence"))
+        if isinstance(topic_info.get("research"), dict):
+            take(topic_info["research"].get("evidence"))
+    return out
+
+def _apply_truth_gate(script, scenes, sources=None, draft_provider=None,
+                      allow_rewrite=True, use_ai_verify=True, fetcher=None):
+    """v17 script truth gate: source link খুলে claim যাচাই, দ্বিতীয় AI
+    (rotation-এর পরের keyed provider) verify, unverified claim AI rewrite
+    সর্বোচ্চ ২বার, তারপর বাক্য বাদ। Source না থাকলে শক্ত claim বাদ যাবে —
+    সেটাই সৎ আচরণ। Code-এর বাধ্যতামূলক সৎ-limit warning gate-এর পর
+    repair দিয়ে ফিরে আসে (ওটা বাইরের তথ্য-দাবি নয়, disclaimer)।"""
+    records = _source_records(sources)
+    keyed = [x["id"] for x in _keyed_providers()]
+    others = [pid for pid in keyed if pid != draft_provider]
+    ai_pid = others[0] if (use_ai_verify and others) else None
+    rewrite_pid = None
+    if allow_rewrite:
+        rewrite_pid = ai_pid or (draft_provider if draft_provider in keyed else None)
+    verify_calls = {"n": 0}
+    def ai_verify(prompt):
+        verify_calls["n"] += 1
+        if verify_calls["n"] > 6:  # quota বাঁচাতে: বাকি claim link/content মিলেই
+            return '{"verdict":"unclear","reason":"second-AI যাচাই সীমা (quota) শেষ"}'
+        return call_provider(ai_pid, prompt)
+    def rewrite(cur_script, cur_scenes, unverified, attempt):
+        bad = "\n".join(f"- {r['text']} (কারণ: {r.get('reason')})" for r in unverified)
+        src = "\n".join(f"- {r['url']}" for r in records) or "(কোনো source নেই)"
+        raw = call_provider(rewrite_pid,
+            "তুমি কঠোর বাংলা ভিডিও সম্পাদক। নিচের draft-এর unverified দাবিগুলো "
+            "source দিয়ে প্রমাণিত নয়। সেগুলো বাদ দাও অথবা প্রমাণ ছাড়া চলবে এমন "
+            "নিরপেক্ষ কথায় বদলাও; নতুন কোনো সংখ্যা/দাম/ফ্রি-limit/তারিখ/feature "
+            "দাবি যোগ করবে না। গঠন (hook/warning/CTA) আর scene সংখ্যা একই রাখো। "
+            "শুধু একই JSON আকারে উত্তর দাও, অন্য কিছু নয়।\n"
+            f"Unverified দাবি:\n{bad}\nSource:\n{src}\nDraft:\n"
+            + json.dumps({"script": cur_script, "scenes": cur_scenes},
+                         ensure_ascii=False)[:7000])
+        return parse_ai_scenes(raw)
+    result = tc.truth_gate(
+        script, scenes, sources=records, fetcher=fetcher,
+        ai_verify=ai_verify if ai_pid else None,
+        rewrite=rewrite if rewrite_pid else None, max_rewrites=2)
+    scenes2 = repair_scenes(result["scenes"])
+    script2 = str(result["script"] or "").strip()
+    if md.HONEST_LIMIT_LINE not in script2:
+        script2 = (script2 + " " + md.HONEST_LIMIT_LINE).strip()
+    record = {
+        "summary": result["summary"], "claims": result["claims"],
+        "history": result["history"], "dropped": result["dropped"],
+        "rewrites_used": result["rewrites_used"],
+        "passed_without_drop": result["passed_without_drop"],
+        "sources": [r["url"] for r in records],
+        "ai_verify_provider": ai_pid, "rewrite_provider": rewrite_pid,
+        "note": ("source link খুলে claim যাচাই হয়েছে; unverified দাবি rewrite/"
+                 "বাদ গেছে। সৎ-limit warning code-এর disclaimer, বাইরের দাবি নয়।"
+                 if records else
+                 "কোনো source link ছিল না — শক্ত দাবি (সংখ্যা/দাম/ফ্রি-limit/"
+                 "তারিখ/feature) বাদ গেছে, অনুমান করে রাখা হয়নি।"),
+    }
+    return script2, scenes2, record
+
+def generate_with_truth(topic, kind, vtype, emotion, seconds, sources=None,
+                        research=None, topic_info=None, fetcher=None):
+    """Rotation: ক্রম অনুযায়ী AI চেষ্টা, দ্বিতীয় AI critique, তারপর truth
+    gate; সব ব্যর্থ হলে template fallback + retry queue নোট।"""
     attempts = []
+    src_records = _source_records(sources, research, topic_info)
     prompt = AI_PROMPT.format(topic=topic, kind=kind, vtype=vtype, emotion=emotion, seconds=seconds,
         design_rules=md.DESIGN_PROMPT_RULES,
-        instructions=effective_prompt_block(["trending_research","viral_script","audio_script_clone","scene_icon_sync","packaging","quality_gates"]))
-    for st in provider_status(STORE["settings"]["provider_order"]):
+        # v17: voice + schedule stage-সহ সব ৮ stage-ই generate prompt-এ যাবে
+        instructions=effective_prompt_block(ins.STAGE_ORDER))
+    if src_records:
+        prompt += ("\nSource link (দাবি করলে এগুলোর বাইরে নয়; link-এ না থাকলে "
+                   "সংখ্যা/দাম/ফ্রি-limit দাবি করবে না):\n"
+                   + "\n".join(f"- {r['url']}" for r in src_records))
+    for st in provider_status(_provider_order()):
         if not st["key_set"]:
             attempts.append({"provider": st["id"], "result": "key নেই, বাদ"})
             continue
@@ -347,28 +483,49 @@ def generate(topic, kind, vtype, emotion, seconds):
             raw = call_provider(st["id"], prompt)
             script, scenes = parse_ai_scenes(raw)
             attempts.append({"provider": st["id"], "result": "draft সফল"})
-            # v10 debate: পরের keyed AI critique+rewrite, ব্যর্থ হলে draft-ই থাকবে
-            others = [x for x in provider_status(STORE["settings"]["provider_order"])
-                      if x["key_set"] and x["id"] != st["id"]]
+            # v10 debate: পরের keyed AI critique+rewrite; গৃহীত না হলে সৎ লেখা
+            others = [x for x in _keyed_providers() if x["id"] != st["id"]]
             if others:
                 try:
                     crit = call_provider(others[0]["id"],
                         "তুমি কঠোর বাংলা ভিডিও সম্পাদক। নিচের draft-কে instruction অনুযায়ী যাচাই করে "
                         "দুর্বল scene ঠিক করে একই JSON আকারে শুধু উন্নত version দাও, অন্য কিছু নয়।\n"
-                        + effective_prompt_block(["viral_script","audio_script_clone","scene_icon_sync","quality_gates"])
+                        + effective_prompt_block(ins.STAGE_ORDER)
                         + "\nDraft:\n" + raw[:6000])
                     script2, scenes2 = parse_ai_scenes(crit)
-                    if quality_gate(repair_scenes(scenes2))["score"] >= quality_gate(repair_scenes(scenes))["score"]:
+                    before = quality_gate(repair_scenes(copy.deepcopy(scenes)))["score"]
+                    after = quality_gate(repair_scenes(scenes2))["score"]
+                    if after > before:
                         script, scenes = script2, scenes2
-                    attempts.append({"provider": others[0]["id"], "result": "critique সফল (debate)"})
+                        attempts.append({"provider": others[0]["id"],
+                            "result": f"critique গৃহীত (debate, score {before}->{after})"})
+                    else:
+                        attempts.append({"provider": others[0]["id"],
+                            "result": f"critique গৃহীত হয়নি (score {before}->{after}), আগের draft রাখা"})
                 except Exception as e:
                     attempts.append({"provider": others[0]["id"],
-                                     "result": f"critique ব্যর্থ, draft রাখা: {type(e).__name__}"})
-            return script, repair_scenes(scenes), st["id"], attempts, False
-        except Exception as e:  # limit/error — নীরবে পরের AI
-            attempts.append({"provider": st["id"], "result": f"ব্যর্থ/limit: {type(e).__name__} {getattr(e, 'code', '')}".strip()})
+                                     "result": f"critique ব্যর্থ, draft রাখা: {e}"[:240]})
+            script, scenes, truth = _apply_truth_gate(
+                script, repair_scenes(scenes), src_records,
+                draft_provider=st["id"], fetcher=fetcher)
+            return {"script": script, "scenes": scenes, "used": st["id"],
+                    "attempts": attempts, "fallback": False, "truth": truth}
+        except Exception as e:  # limit/error — সৎ কারণসহ পরের AI
+            attempts.append({"provider": st["id"], "result": f"ব্যর্থ/limit: {e}"[:240]})
     script, scenes = template_fallback(topic, kind, vtype, emotion, seconds)
-    return script, repair_scenes(scenes), "template-fallback", attempts, True
+    # fallback-এ AI rewrite নয় (AI-ই নেই/ব্যর্থ); শক্ত দাবি বাদ, গঠন অটুট
+    script, scenes, truth = _apply_truth_gate(
+        script, repair_scenes(scenes), src_records, draft_provider=None,
+        allow_rewrite=False, use_ai_verify=False, fetcher=fetcher)
+    return {"script": script, "scenes": scenes, "used": "template-fallback",
+            "attempts": attempts, "fallback": True, "truth": truth}
+
+def generate(topic, kind, vtype, emotion, seconds, sources=None, research=None,
+             topic_info=None, fetcher=None):
+    out = generate_with_truth(topic, kind, vtype, emotion, seconds,
+                              sources=sources, research=research,
+                              topic_info=topic_info, fetcher=fetcher)
+    return out["script"], out["scenes"], out["used"], out["attempts"], out["fallback"]
 
 
 # ---------- AI auto style বাছাই (হাতে বাছার option নেই — তাহসানের সিদ্ধান্ত) ----------
@@ -410,16 +567,16 @@ _MOVEMENTS = ["zoom-in", "pan-left", "pop", "pan-right", "zoom-out", "slide-up"]
 def _icon_for(text, fallback="bolt"):
     return md.detect_icon(text, fallback)
 def sync_scenes(scenes, topic="", vtype="tutorial", kind="motion"):
-    """প্রতিটা scene-এ start/end, subtitle, icon, image keyword, movement — voice_line-এর সাথে sync।"""
+    """প্রতিটা scene-এ start/end, subtitle, icon, image keyword, movement —
+    voice_line-এর সাথে sync। শেষে icon gate: বিষয়ের keyword প্রমাণ ছাড়া
+    ভুল icon render হবে না (next_icon ঘূর্ণন নয়)।"""
     t = 0.0
     for i, s in enumerate(scenes):
         line = str(s.get("voice_line") or s.get("title") or "")
         s["icon"] = ("warning" if s.get("type") == "warning" else
-                     _icon_for(line + " " + str(s.get("title","")), s.get("icon", "bolt")))
-        if i and s["icon"] == scenes[i-1]["icon"]:
-            s["icon"] = md.next_icon(s["icon"], scenes[i-1]["icon"])
+                     _icon_for(line + " " + str(s.get("title", "")), s.get("icon", "bolt")))
         # image: নিজের generated visual-এর keyword (placeholder নয়, render-এ gradient+icon দিয়ে তৈরি)
-        s["image_keyword"] = (topic + " " + str(s.get("title",""))).strip()[:80]
+        s["image_keyword"] = (topic + " " + str(s.get("title", ""))).strip()[:80]
         s["image_source"] = "own-generated"
         # layout বৈচিত্র্য: chart/phone/text ঘুরিয়ে, পরপর একই নয়
         s["layout"] = ("phone" if s["icon"] == "phone" else
@@ -434,7 +591,7 @@ def sync_scenes(scenes, topic="", vtype="tutorial", kind="motion"):
                  "visual": f"{hit} বলার সময় {icon} icon বড় করে দেখাও"}
                 for icon, hit in md.detect_icons(line)[:4]]
         if not cues:
-            cues = [{"word": str(s.get("title",""))[:30], "icon": s["icon"],
+            cues = [{"word": str(s.get("title", ""))[:30], "icon": s["icon"],
                      "visual": "title-এর বিষয় iconসহ দেখাও"}]
         dur = float(s["seconds"])
         for j, c in enumerate(cues):
@@ -447,88 +604,282 @@ def sync_scenes(scenes, topic="", vtype="tutorial", kind="motion"):
     # v14 template: scene type/বিষয় অনুযায়ী app নিজে বাছে, পরপর একই নয়
     for s, tid in zip(scenes, md.choose_templates(scenes, vtype, kind, topic)):
         s["template"] = tid
+    # v17 icon gate (শেষ দেয়াল): প্রমাণহীন/ভুল icon বদলে সঠিক/নিরপেক্ষ,
+    # সিদ্ধান্ত scene["icon_gate"]-এ record থাকে।
+    md.apply_icon_gate(scenes, topic=topic)
     return scenes
+
 _CHAPTER_BEATS = ["কেন এটা দরকার", "কোথা থেকে শুরু", "প্রথম সেটআপ", "আসল কাজের ধাপ",
  "উদাহরণ দিয়ে দেখুন", "সাধারণ ভুল", "ভালো ফল পাওয়ার ট্রিক", "নিজে যাচাই করুন"]
-def expand_to_duration(scenes, topic, seconds, emotion="উৎসাহী", vtype="tutorial", kind="motion"):
-    """Long video: base scene-গুলোকে chapter ধরে beat-এ ভাগ করে target duration পর্যন্ত বাড়াও।
-    AI একবারেই ২০ মিনিটের JSON দিতে পারে না — chapter কাঠামো deterministic, প্রতি beat-এ
-    আলাদা title/voice/icon/movement, মোট সময় target-এর ±৫%-এর মধ্যে।"""
+MAX_CHAPTER_AI_CALLS = 8  # quota সুরক্ষা: এর বেশি chapter AI call এক project-এ নয়
+
+def _chapter_ai_scenes(topic, chapter_no, beats, need, emotion, vtype, kind,
+                       used_lines, exhausted, sources):
+    """এক chapter-এর আলাদা AI generation চেষ্টা। সফল হলে (scenes, provider),
+    না হলে (None, কারণ)। Quota-তে ব্যর্থ provider বাকি chapter-এ আর ডাকা
+    হয় না (exhausted set)। একই voice_line repeat হলে সেই scene বাদ।"""
+    keyed = [x["id"] for x in _keyed_providers() if x["id"] not in exhausted]
+    if not keyed:
+        return None, "AI key নেই/সব provider quota-তে আটকা"
+    src_note = ""
+    if sources:
+        src_note = ("\nSource link (এর বাইরে সংখ্যা/দাম/ফ্রি-limit দাবি নয়):\n"
+                    + "\n".join(f"- {r['url']}" for r in sources))
+    prompt = (
+        f"তুমি বাংলা motion-graphics ভিডিওর script+scene লেখক। বিষয়: {topic}\n"
+        f"এটা লম্বা ভিডিওর chapter {chapter_no}। এই chapter-এর beat ক্রম: "
+        + " -> ".join(beats) + f"\nঠিক {need}টা scene দাও, প্রতি beat-এ একটা। "
+        "প্রতি scene-এর voice_line সম্পূর্ণ আলাদা হবে, আগের chapter-এর লাইন "
+        "repeat নয়, একই লাইন ঘুরিয়ে নয়। সহজ বাংলা, title সর্বোচ্চ ৮ শব্দ, "
+        "sub ১২ শব্দ। প্রমাণ ছাড়া সংখ্যা/দাম/'১০০% ফ্রি'/unlimited দাবি নিষেধ; "
+        "যে বাটন/ধাপ নিশ্চিত জানো না বানিয়ে লিখবে না।\n"
+        + effective_prompt_block(["viral_script", "audio_script_clone", "voice",
+                                  "scene_icon_sync", "quality_gates"])
+        + "\n" + md.DESIGN_PROMPT_RULES + src_note
+        + '\nশুধু JSON দাও: {"script":"...","scenes":[{"type":"point|step|warning",'
+          '"kicker":"...","title":"...","sub":"...","seconds":8,'
+          '"layout":"text-icon","icon":"bolt","template":"dark-neon",'
+          f'"emotion":"{emotion}","voice_line":"..."}}]}}')
+    errors = []
+    for pid in keyed:
+        try:
+            _script, scenes = parse_ai_scenes(call_provider(pid, prompt))
+        except Exception as e:
+            errors.append(f"{pid}: {e}"[:160])
+            if qe.classify_error(e) == "hard":
+                exhausted.add(pid)  # quota/login: বাকি chapter-এ আর পোড়ানো নয়
+            continue
+        fresh = []
+        for sc in scenes:
+            key = re.sub(r"\s+", " ", str(sc.get("voice_line", "")).strip().lower())
+            if not key or key in used_lines:
+                continue  # একই voice_line বারবার নয়
+            used_lines.add(key)
+            fresh.append(sc)
+        if len(fresh) >= max(2, need // 2):
+            return fresh[:need], pid
+        errors.append(f"{pid}: আলাদা scene কম ({len(fresh)}/{need})")
+    return None, "; ".join(errors) or "AI chapter হয়নি"
+
+def expand_to_duration(scenes, topic, seconds, emotion="উৎসাহী", vtype="tutorial",
+                       kind="motion", sources=None, return_info=False):
+    """Long video: chapter ধরে আলাদা AI generation চেষ্টা; AI না থাকলে/ব্যর্থ
+    হলে সৎভাবে কম scene (base scene-ই লম্বা করে target মেলানো) + সতর্কতা।
+    একই voice_line ঘুরিয়ে বাড়ানো হয় না।"""
     seconds = int(seconds)
+    info = {"target_seconds": seconds, "ai_chapters": 0, "ai_providers": [],
+            "warnings": [], "truth": None}
     if seconds <= 60:
-        # short-ও target মেলাও: scene সময় অনুপাতে scale
         total = sum(s["seconds"] for s in scenes) or 1
         for s in scenes:
             s["seconds"] = round(max(1.5, s["seconds"] * seconds / total), 2)
-        return sync_scenes(repair_scenes(scenes), topic, vtype, kind)
-    per_scene = 6.0
-    n = max(12, round(seconds / per_scene))
-    hook, cta = scenes[0], scenes[-1]
-    middle = [s for s in scenes[1:-1]] or scenes
-    out = [dict(hook, seconds=per_scene)]
-    for i in range(n - 2):
-        base = middle[i % len(middle)]
-        beat = _CHAPTER_BEATS[i % len(_CHAPTER_BEATS)]
-        chapter = i // len(_CHAPTER_BEATS) + 1
-        title = " ".join(beat.split()[:8])
-        out.append({"id": uuid.uuid4().hex[:8],
-            "type": "warning" if "ভুল" in beat else ("step" if i % 2 else "point"),
-            "kicker": beat, "title": title,
-            "sub": " ".join(str(base.get("sub") or topic).split()[:12]),
-            "seconds": per_scene, "layout": "text-icon", "icon": base.get("icon", "bolt"),
-            "emotion": ("সিরিয়াস" if "ভুল" in beat else
-                        "অবাক" if "ট্রিক" in beat else
-                        "উৎসাহী" if i % 4 == 0 else "বন্ধুসুলভ"),
-            "voice_line": f"{beat}। {base.get('voice_line') or topic} এই ধাপটা মন দিয়ে দেখুন।"})
-    out.append(dict(cta, seconds=per_scene))
-    return sync_scenes(repair_scenes(out), topic, vtype, kind)
-def render_estimate(seconds, size="9:16"):
-    """সৎ render হিসাব: free CPU-তে 1080p Remotion ধীর; chunk ছাড়া লম্বা ভিডিও ঘণ্টা লাগতে পারে।"""
-    seconds = int(seconds)
-    # মোটামুটি: 1080p 30fps free/shared CPU-তে প্রতি ভিডিও-সেকেন্ডে ~4-10s render
-    lo, hi = seconds * 4, seconds * 10
-    chunks = max(1, (seconds + 299) // 300)
-    return {"video_seconds": seconds, "size": size,
-        "estimate_minutes": [round(lo/60), round(hi/60)], "chunks_5min": chunks,
-        "note": ("Short render কয়েক মিনিটে হবে।" if seconds <= 60 else
-                 f"লম্বা ভিডিও free CPU-তে আনুমানিক {round(lo/60)}-{round(hi/60)} মিনিট render লাগতে পারে; "
-                 f"{chunks}টা ৫-মিনিটের chunk-এ ভাগ করে render করাই নিরাপদ, একটানা নয়। "
-                 "Script/scene/voice sync এখনই তৈরি, MP4 render queue-তে chunk অনুযায়ী হবে।")}
+        out = sync_scenes(repair_scenes(scenes), topic, vtype, kind)
+        info.update(actual_seconds=round(sum(x["seconds"] for x in out), 1),
+                    scene_count=len(out))
+        return (out, info) if return_info else out
+    per_scene = 8.0
+    n_target = max(12, round(seconds / per_scene))
+    hook = dict(scenes[0]); cta = dict(scenes[-1])
+    used_lines = {re.sub(r"\s+", " ", str(x.get("voice_line", "")).strip().lower())
+                  for x in (hook, cta)}
+    middle, exhausted = [], set()
+    src_records = _source_records(sources)
+    chapter_no = 0
+    while len(middle) + 2 < n_target and chapter_no < MAX_CHAPTER_AI_CALLS:
+        chapter_no += 1
+        need = min(len(_CHAPTER_BEATS), n_target - 2 - len(middle))
+        if need < 3:
+            break
+        beats = [_CHAPTER_BEATS[(chapter_no - 1 + i) % len(_CHAPTER_BEATS)]
+                 for i in range(need)]
+        got, how = _chapter_ai_scenes(topic, chapter_no, beats, need, emotion,
+                                      vtype, kind, used_lines, exhausted,
+                                      src_records)
+        if not got:
+            info["warnings"].append(
+                f"Chapter {chapter_no} AI generation হয়নি: {how}")
+            break
+        info["ai_chapters"] += 1
+        if how not in info["ai_providers"]:
+            info["ai_providers"].append(how)
+        middle.extend(got)
+    if middle:
+        # chapter scene-এর শক্ত দাবিও truth gate পার হবে (rewrite ছাড়া:
+        # quota বাঁচাতে unverified বাক্য সরাসরি বাদ)
+        _s, middle, truth = _apply_truth_gate(
+            " ".join(x["voice_line"] for x in middle), middle, src_records,
+            draft_provider=info["ai_providers"][0] if info["ai_providers"] else None,
+            allow_rewrite=False)
+        info["truth"] = truth
+        out = [hook] + middle + [cta]
+    else:
+        out = [dict(x) for x in scenes]
+        info["warnings"].append(
+            "AI chapter generation পাওয়া যায়নি — একই লাইন ঘুরিয়ে scene "
+            "বাড়ানো হয়নি; কম scene-ই লম্বা করে target সময় মেলানো হয়েছে, "
+            "voice-এর পর বিরতি বেশি থাকতে পারে। AI key/quota এলে আবার "
+            "বানালে chapter ধরে আলাদা scene আসবে।")
+    if len(out) < n_target and middle:
+        info["warnings"].append(
+            f"Target {n_target} scene-এর বদলে {len(out)} scene হয়েছে "
+            "(AI chapter সীমা/quota) — scene লম্বা করে সময় মেলানো হয়েছে।")
+    # মোট সময় target-এ মেলাও (scene কম হলে প্রতি scene লম্বা, সতর্কতাসহ)
+    total = sum(float(x["seconds"]) for x in out) or 1
+    for x in out:
+        x["seconds"] = round(max(2.0, float(x["seconds"]) * seconds / total), 2)
+    out = sync_scenes(repair_scenes(out), topic, vtype, kind)
+    info.update(actual_seconds=round(sum(x["seconds"] for x in out), 1),
+                scene_count=len(out), target_scene_count=n_target)
+    return (out, info) if return_info else out
 
-def create_project(topic, kind="motion", vtype="tutorial", size="9:16", style="neon-circuit",
-                   emotion="উৎসাহী", seconds=30, source="manual", voice_style="auto"):
+def render_estimate(seconds, size="9:16"):
+    """সৎ render হিসাব: builtin renderer 540x960/24fps (1080p নয়), free
+    CPU-তে ধীর; লম্বা ভিডিও chunk ধরে render হয়।"""
+    seconds = int(seconds)
+    lo, hi = seconds * 2, seconds * 6
+    chunks = max(1, (seconds + 299) // 300)
+    res = RENDER_SIZES.get(size, RENDER_SIZES["9:16"])
+    return {"video_seconds": seconds, "size": size,
+        "resolution": res, "fps": 24,
+        "estimate_minutes": [round(lo/60), round(hi/60)], "chunks_5min": chunks,
+        "note": (f"Render হবে {res[0]}x{res[1]} (1080p নয়), 24fps। "
+                 + ("Short render কয়েক মিনিটে হবে।" if seconds <= 60 else
+                 f"লম্বা ভিডিও free CPU-তে আনুমানিক {round(lo/60)}-{round(hi/60)} মিনিট "
+                 f"render লাগতে পারে; {chunks}টা ৫-মিনিটের chunk-এ ভাগ করে "
+                 "render হবে, একটানা নয়।"))}
+
+def _normalize_colors(style, defaults=None):
+    """Style-এর রং validate/normalize: '#rgb'/নাম/tuple -> '#rrggbb'।
+    অবৈধ হলে ValueError (নীরবে কালো নয়)।"""
+    defaults = defaults or {"bg": "#111111", "bg2": "#222222",
+                            "text": "#ffffff", "accent": "#ffd400"}
+    out = {}
+    for field in ("bg", "bg2", "text", "accent"):
+        raw = (style or {}).get(field, defaults[field])
+        rgb = md.parse_color(raw)
+        if rgb is None:
+            raise ValueError(f"style-এর {field} রং ঠিক নয়: {raw!r} "
+                             "(যেমন #112233 দাও)")
+        out[field] = md.color_hex(rgb)
+    return out
+
+def _custom_style_by_id(style_id):
+    return next((x for x in STORE.get("custom_styles", [])
+                 if x.get("id") == style_id), None)
+
+def resolve_style(style_param, topic="", kind="motion", vtype="tutorial",
+                  emotion="উৎসাহী"):
+    """Style parameter মানো: 'auto'/খালি হলে AI বাছে; 'favorite' হলে
+    favorite তালিকার প্রথমটা; custom style id / ৭২ style-এর id হলে সেটাই।
+    অজানা id হলে crash নয়, AI বেছে কারণ লিখে দেয়।
+    Return (style_dict, reason, custom_style_or_None)।"""
+    sid = str(style_param or "auto").strip()
+    if sid in ("", "auto", "ai"):
+        st, reason = choose_style(topic, kind, vtype, emotion)
+        return dict(st), reason, None
+    if sid in ("favorite", "favorites", "প্রিয়"):
+        for fav in STORE.get("favorites", []):
+            st, reason, custom = resolve_style(fav, topic, kind, vtype, emotion)
+            if "অজানা" not in reason:
+                return st, f"favorite থেকে বাছা: {st.get('name', fav)}", custom
+        st, reason = choose_style(topic, kind, vtype, emotion)
+        return dict(st), "favorite তালিকা খালি/অবৈধ — " + reason, None
+    custom = _custom_style_by_id(sid)
+    if custom:
+        st = dict(custom)
+        st.update(_normalize_colors(st))
+        return st, f"নিজের custom style বাছা হয়েছে: {st.get('name', sid)}", dict(st)
+    if sid in STYLE_BY_ID:
+        st = dict(STYLE_BY_ID[sid])
+        return st, f"বাছা style ব্যবহার হয়েছে: {st['name']} ({st['category']})", None
+    st, reason = choose_style(topic, kind, vtype, emotion)
+    return dict(st), f"অজানা style {sid!r} বাদ — " + reason, None
+
+def build_prompt_pack(topic, scenes, packaging=None):
+    """আসল ready prompt pack: প্রতি scene-এর copy-paste prompt। Packaging-এ
+    'ready prompt pack' দাবি থাকলে এটা project-এ সত্যিই থাকবে।"""
+    prompts = []
+    for i, sc in enumerate(scenes or []):
+        prompts.append({
+            "scene_id": sc.get("id"), "scene_index": i,
+            "title": sc.get("title", ""),
+            "prompt": (f"Motion graphics scene, বিষয়: {topic}. "
+                       f"Title: {sc.get('title','')}. Sub: {sc.get('sub','')}. "
+                       f"Voice line: {sc.get('voice_line','')}. "
+                       f"Icon: {sc.get('icon','bolt')}, layout: {sc.get('layout','text-icon')}, "
+                       f"template: {sc.get('template','dark-neon')}, "
+                       f"movement: {sc.get('movement','zoom-in')}, "
+                       f"emotion: {sc.get('emotion','বন্ধুসুলভ')}. "
+                       "সহজ বাংলা, বড় পড়া-যায় এমন লেখা, পরপর একই icon/layout নয়, "
+                       "প্রমাণ ছাড়া ফ্রি/unlimited দাবি নয়।")})
+    copy_text = "\n\n".join(
+        f"Scene {x['scene_index'] + 1} — {x['title']}\n{x['prompt']}"
+        for x in prompts)
+    return {"ready": True, "count": len(prompts), "prompts": prompts,
+            "copy_text": copy_text,
+            "note": "প্রতি scene-এর ready prompt; copy করে যেকোনো AI-তে বসানো যাবে।"}
+
+def create_project(topic, kind="motion", vtype="tutorial", size="9:16", style="auto",
+                   emotion="উৎসাহী", seconds=30, source="manual", voice_style="auto",
+                   sources=None, topic_info=None, research=None, fetcher=None):
     seconds = int(seconds) if int(seconds) in DURATION_OPTIONS else min(DURATION_OPTIONS, key=lambda x: abs(x-int(seconds)))
-    script, scenes, used, attempts, fallback = generate(topic, kind, vtype, emotion, seconds)
-    scenes = expand_to_duration(scenes, topic, seconds, emotion, vtype, kind)
+    src_records = _source_records(sources, research, topic_info)
+    gen = generate_with_truth(topic, kind, vtype, emotion, seconds,
+                              sources=src_records, fetcher=fetcher)
+    script, scenes, used, attempts, fallback = (gen["script"], gen["scenes"],
+        gen["used"], gen["attempts"], gen["fallback"])
+    scenes, duration_info = expand_to_duration(
+        scenes, topic, seconds, emotion, vtype, kind,
+        sources=src_records, return_info=True)
     script = " ".join(s["voice_line"] for s in scenes)
-    st, style_reason = choose_style(topic, kind, vtype, emotion)  # manual style নয়, AI বাছে
+    st, style_reason, custom_style = resolve_style(style, topic, kind, vtype, emotion)
+    size = size if size in SIZES else "9:16"
+    research = research or (topic_info or {}).get("research") or \
+        ins.research_score(topic, source)
+    if src_records and isinstance(research, dict):
+        research = copy.deepcopy(research)
+        ev = research.setdefault("evidence", {})
+        ev["links"] = [r["url"] for r in src_records]
+    packaging = ins.packaging_for(topic, scenes, seconds, vtype)
+    prompt_pack = build_prompt_pack(topic, scenes, packaging)
+    packaging["prompt_pack_ready"] = True
+    packaging["prompt_pack_count"] = prompt_pack["count"]
     proj = {
         "id": uuid.uuid4().hex[:10], "topic": topic, "kind": kind, "video_type": vtype,
-        "size": size if size in SIZES else "9:16", "style": st["id"], "style_reason": style_reason, "emotion": emotion,
+        "size": size, "style": st["id"], "style_reason": style_reason, "emotion": emotion,
         "script": script, "scenes": scenes, "stage": "scene",
-        "colors": {"bg": st["bg"], "bg2": st["bg2"], "text": st["text"], "accent": st["accent"]},
+        "colors": _normalize_colors(st),
         "voice": VOICES[0], "voice_style": voice_style if voice_style in vd.VOICE_STYLES else "auto",
         "music": st.get("music_suggestion", MUSICS[0]), "music_volume": 30,
         "logo": {"text": "", "image": "", "corner": "top-right", "size": 64},
         "ai_used": used, "ai_attempts": attempts, "source": source,
-        "research": ins.research_score(topic, source),
-        "packaging": ins.packaging_for(topic, scenes, seconds, vtype),
+        "research": research, "packaging": packaging, "prompt_pack": prompt_pack,
+        "truth": gen["truth"],
+        "topic_gate": (topic_info or {}).get("topic_gate"),
+        "sources": [r["url"] for r in src_records],
+        "duration_plan": duration_info,
         "instruction_stages": ins.STAGE_ORDER, "quality": quality_gate(scenes),
         "duration_seconds": seconds, "total_seconds": round(sum(x["seconds"] for x in scenes), 1),
-        "render_estimate": render_estimate(seconds, size if size in SIZES else "9:16"),
+        "render_estimate": render_estimate(seconds, size),
         "created": now_str(), "updated": now_str(),
     }
+    if custom_style:
+        proj["custom_style"] = custom_style
+    if duration_info.get("truth"):
+        proj["truth_chapters"] = duration_info["truth"]
     if kind == "cartoon":
         proj["cartoon"] = cartoon_plan(topic, scenes)
     vd.direct_project(proj)  # v9: প্রতিটা scene-এ emotion/pronunciation direction
     proj["quality"] = quality_gate(scenes, proj["research"], proj["packaging"],
-                                   proj["voice_direction"]["score"])
+                                   audio_score=proj["voice_direction"]["score"])
     with LOCK:
         STORE["projects"].insert(0, proj)
         if fallback:
-            STORE["queue"].insert(0, {"id": uuid.uuid4().hex[:8], "kind": "ai-retry",
-                "project_id": proj["id"], "topic": topic, "status": "অপেক্ষা — AI limit/key এলে আবার চেষ্টা হবে",
-                "created": now_str()})
+            _enqueue_queue_item({
+                "id": uuid.uuid4().hex[:8], "kind": "ai-retry",
+                "project_id": proj["id"], "topic": topic,
+                "status": "অপেক্ষা — AI limit/key এলে আবার চেষ্টা হবে",
+                "created": now_str(), **qe.new_item_fields()}, project=proj)
         save_store(STORE)
     return proj
 
@@ -549,20 +900,52 @@ def cartoon_plan(topic, scenes):
             "dialogue": dialogue,
             "story_arc": ["শুরু (সমস্যা)", "মাঝখান (কথোপকথন)", "শেষ (শিক্ষা/মজার মোড়)"]}
 
+def duplicate_project(proj):
+    """কপি: নতুন id, render/audio/drive record ছাড়া (অন্যের MP4 share নয়),
+    stage আবার scene — নিজে render/quality pass করে তবেই approve।"""
+    q = copy.deepcopy(proj)
+    q["id"] = uuid.uuid4().hex[:10]
+    q["topic"] = str(q.get("topic", "")) + " (কপি)"
+    q["created"] = q["updated"] = now_str()
+    q["duplicated_from"] = proj["id"]
+    for k in ("render", "audio", "drive_sync", "thumbnail"):
+        q.pop(k, None)
+    q["render_stale"] = True
+    q["stage"] = "scene"
+    with LOCK:
+        STORE["projects"].insert(0, q)
+        save_store(STORE)
+    return q
+
 def clone_status():
+    """Slot অবস্থা manifest + আসল file মিলিয়ে (vd.manifest_status):
+    manifest-এ segment থাকলেও file না থাকলে present নয়, সৎ note।"""
     d = VOICE_DIR; out = []
-    manifest = vd.read_manifest(d) if d.exists() else None
-    seg_by_slot = {x.get("slot"): x for x in (manifest or {}).get("segments", [])}
+    ms = vd.manifest_status(d)
+    manifest = ms.get("manifest") or {}
+    seg_by_slot = {x.get("slot"): x for x in manifest.get("segments", [])
+                   if isinstance(x, dict)}
+    missing = set(ms.get("missing_files") or [])
     for i, slot in enumerate(CLONE_SLOTS):
         f = next((x for x in d.glob(f"slot-{i}.*")), None) if d.exists() else None
         seg = seg_by_slot.get(i) or {}
+        seg_missing = bool(seg.get("file")) and seg["file"] in missing
+        if seg_missing and not f:
+            note = ("manifest-এ reference আছে কিন্তু file নেই "
+                    f"({seg['file']}) — sample আবার upload করতে হবে")
+        elif seg and f:
+            note = f"reference তৈরি ({seg.get('seconds')} সেকেন্ড)"
+        elif f:
+            note = "sample আছে"
+        else:
+            note = "বাকি — এক বড় ২-৩ মিনিটের sample দিলে নিজে ভাগ হবে"
         out.append({"slot": i, "emotion": slot, "present": bool(f),
                     "file": f.name if f else None,
-                    "seconds": seg.get("seconds"),
-                    "source": "master-split" if seg else ("আলাদা upload" if f else None),
-                    "note": (f"reference তৈরি ({seg.get('seconds')} সেকেন্ড)" if seg else
-                             "sample আছে" if f else
-                             "বাকি — এক বড় ২-৩ মিনিটের sample দিলে নিজে ভাগ হবে")})
+                    "seconds": seg.get("seconds") if f else None,
+                    "source": (seg.get("source") or "master-split") if seg and f
+                              else ("আলাদা upload" if f else None),
+                    "manifest_state": ms.get("state"),
+                    "note": note})
     return out
 
 def clone_engine_status():
@@ -570,10 +953,15 @@ def clone_engine_status():
     slots = clone_status()
     ready = sum(1 for x in slots if x["present"])
     d = VOICE_DIR
-    manifest = vd.read_manifest(d) if d.exists() else None
+    ms = vd.manifest_status(d)
+    manifest = ms.get("manifest")
     master = next((x.name for x in d.glob("master.*")), None) if d.exists() else None
     hook = bool(os.environ.get("CLONE_TTS_URL", "").strip())
-    if hook and ready >= 5:
+    if ms.get("state") == "manifest_corrupt":
+        state, note = "manifest_corrupt", (
+            "Voice manifest নষ্ট — কোন sample কোন emotion জানা নেই। "
+            + str(ms.get("warning") or "Master sample আবার দাও।"))
+    elif hook and ready >= 5:
         state, note = "ready", "Clone engine যুক্ত ও reference তৈরি — hook/CTA-তে clone আগে চলবে।"
     elif ready >= 5:
         state, note = "sample_ready_engine_missing", ("Reference sample তৈরি, কিন্তু clone engine এখনো যুক্ত নয় — "
@@ -587,9 +975,15 @@ def clone_engine_status():
             "master_present": bool(master), "master_file": master,
             "split_done": bool((manifest or {}).get("split_done")),
             "analysis": (manifest or {}).get("analysis"),
+            "manifest_status": {"state": ms.get("state"),
+                                "missing_files": ms.get("missing_files") or [],
+                                "present_files": ms.get("present_files") or [],
+                                "slot_files": ms.get("slot_files") or [],
+                                "master_files": ms.get("master_files") or [],
+                                "warning": ms.get("warning")},
             "engine_hook_configured": hook,
             "engine_ready": bool(hook and ready >= 5),
-            "fallback": "gemini-tts -> google-free-tts -> guide-voice",
+            "fallback": "নির্দিষ্ট voice route-ই চলবে (Settings); quota শেষে থামবে, robotic/guide দিয়ে চুপচাপ নয়",
             "storage_note": "Free server restart/redeploy-এ sample মুছতে পারে — আসল record ফোনেও রেখে দাও।",
             "sample_guide": vd.SAMPLE_GUIDE}
 
@@ -635,10 +1029,11 @@ def _decode_to_samples(data, ctype=""):
     """WAV সরাসরি; MP3/অন্য format ffmpeg থাকলে। না পারলে exception (সৎ fallback)।"""
     if data[:4] == b"RIFF" or "wav" in ctype:
         return vd.decode_wav_bytes(data)
-    import shutil, tempfile
-    ffmpeg = shutil.which("ffmpeg")
+    import tempfile
+    ffmpeg = _ffmpeg_exe()  # system, না হলে imageio-ffmpeg bundled
     if not ffmpeg:
-        raise ValueError("MP3 decode-এর ffmpeg এই server-এ নেই")
+        raise ValueError("MP3 decode-এর ffmpeg এই server-এ নেই "
+                         "(system/imageio-ffmpeg কোনোটাই নয়)")
     with tempfile.TemporaryDirectory() as td:
         src, dst = Path(td) / "in.audio", Path(td) / "out.wav"
         src.write_bytes(data)
@@ -736,6 +1131,26 @@ def _whole_script_voice(proj):
                       "আসল duration মেপে scene-ভাগ", speech_seconds)
     return out, len(groups)
 
+def _real_voice_score(samples, sr, routes_used):
+    """আসল voice তৈরি হওয়ার পর মাপা score (loudness/clipping/নীরবতা)।
+    Guide tone আসল voice নয় — তখন None (voice stage unknown থাকবে,
+    direction score দিয়ে voice-এর নম্বর বানানো নয়)।"""
+    routes = set(routes_used or [])
+    if not samples or not sr or routes <= {"guide-voice-fallback"}:
+        return None, None
+    analysis = vd.analyze_samples(samples, sr, segment=True)
+    score = 100.0
+    rms_db = analysis.get("rms_db")
+    if rms_db is not None:
+        score -= min(40.0, abs(float(rms_db) + 16.0) * 3.0)
+    clip = float(analysis.get("clipping_pct") or 0)
+    if clip > 0.1:
+        score -= min(30.0, clip * 10.0)
+    silence = float(analysis.get("silence_pct") or 0)
+    if silence > 45:
+        score -= min(25.0, silence - 45.0)
+    return max(0, min(100, round(score))), analysis
+
 def build_project_audio(proj):
     """Directed voice, v15 gate + v16 whole-script: clone (engine থাকলে)
     scene ধরে; না হলে পুরো script এক request-এ নির্দিষ্ট voice
@@ -750,13 +1165,14 @@ def build_project_audio(proj):
     profile = next((v for v in VOICE_PROFILES if v["name"] == proj["voice"]), VOICE_PROFILES[0])
     clone = clone_engine_status()
     want_clone_all = profile["id"] == "bn-clone" or os.environ.get("CLONE_FULL") == "1"
-    real_tts_ok = total <= 180 and len(proj["scenes"]) <= 24
+    # v17: 180s/24-scene বাধা নেই — long video-তেও whole-script group voice
+    # (প্রতি group এক request, _whole_script_voice নিজে ভাগ করে)।
     all_samples, plan, t = [], [], 0.0
     clone_used = 0
     # v16: clone engine না থাকলে পুরো script এক request-এ (quota বাঁচে,
     # ধারাবাহিকতা থাকে)। clone থাকলে আগের scene-পথ (hook/CTA clone আগে)।
     whole, voice_requests = None, 0
-    if real_tts_ok and not clone["engine_ready"] \
+    if not clone["engine_ready"] \
             and fixed_voice_route() != "clone" \
             and os.environ.get("MOTION_DISABLE_REAL_TTS") != "1" \
             and os.environ.get("MOTION_ALLOW_GUIDE_VOICE") != "1":
@@ -795,7 +1211,7 @@ def build_project_audio(proj):
             or fixed_voice_route() == "clone"
         if clone["engine_ready"] and clone_first:
             routes.append(("clone", lambda d=d: _clone_tts(d["spoken_text"], d)))
-        if real_tts_ok and os.environ.get("MOTION_DISABLE_REAL_TTS") != "1" \
+        if os.environ.get("MOTION_DISABLE_REAL_TTS") != "1" \
                 and fixed_voice_route() != "clone":
             routes.append(("fixed-voice", lambda d=d: synth_speech(
                 d["spoken_text"], d, allow_google_fallback=True)))
@@ -816,9 +1232,7 @@ def build_project_audio(proj):
             raise VoiceGateError(
                 f"Scene {i + 1}-এর নির্দিষ্ট voice পাওয়া যায়নি — video থামলো, "
                 "robotic/guide voice দিয়ে চুপচাপ বানানো হবে না। কারণ: "
-                + ("; ".join(errors) or
-                   ("লম্বা ভিডিও একবারে voice হয় না, chunk লাগবে" if not real_tts_ok
-                    else "voice route বন্ধ আছে"))
+                + ("; ".join(errors) or "voice route বন্ধ আছে")
                 + "। quota reset হলে আবার চেষ্টা করো।")
         if samples is None:
             # guide tone শুধু test env-এ (উপরে gate)
@@ -865,12 +1279,16 @@ def build_project_audio(proj):
                 " Direction মেনে " + ", ".join(routes_used) + " চলেছে।")
     else:
         note = "Clone engine আছে কিন্তু এই build-এ clone route সফল হয়নি; directed fallback চলেছে।"
-    if not real_tts_ok:
-        note += " লম্বা ভিডিওর voice chunk ধরে বানাতে হবে (একবারে নয়)।"
+    if total > 180:
+        note += (f" লম্বা ভিডিও ({round(total)}s): voice group ধরে হয়েছে, "
+                 "render chunk ধরে হবে।")
     if whole is not None:
         note += (f" পুরো script {voice_requests} request-এ voice হয়েছে "
                  f"({len(plan)} scene-এর জন্য আলাদা আলাদা নয়)।")
+    voice_score, voice_analysis = _real_voice_score(
+        all_samples, audio_engine.SR, routes_used)
     return {"voice_file": str(voice_path), "music_file": str(music_path),
+            "voice_score": voice_score, "voice_analysis": voice_analysis,
             "mixed_file": str(mixed), "seconds": round(total,2), "sync_plan": plan,
             "voice_requests": voice_requests,
             "lipsync_frames": lips, "voice_route": ", ".join(routes_used),
@@ -917,50 +1335,206 @@ def remotion_export(proj):
 REMOTION_DIR = Path(os.environ.get("REMOTION_DIR", BASE.parent / "remotion-template"))
 COMP_BY_SIZE = {"9:16": "Short", "16:9": "Long", "1:1": "Square", "4:5": "Portrait45"}
 
+def _stamp_existing_queue(queue_name="queue"):
+    """পুরনো queue item-এ idempotency key না থাকলে project দিয়ে stamp করো,
+    যাতে নতুন duplicate enqueue পুরনোটাকেই চিনতে পারে।"""
+    projects = {x["id"]: x for x in STORE.get("projects", [])}
+    for item in STORE.get(queue_name, []):
+        if not item.get("idempotency_key"):
+            qe.stamp_idempotency(item, project=projects.get(item.get("project_id")))
+
+def _enqueue_queue_item(item, project=None, queue_name="queue"):
+    """Idempotent enqueue, STORE-এর insert(0) (নতুন আগে) convention মেনে।
+    Caller-কে LOCK ধরে save করতে হবে। Return (action, item):
+    enqueued | already_active | return_previous।"""
+    queue = STORE.setdefault(queue_name, [])
+    _stamp_existing_queue(queue_name)
+    action, got = qe.enqueue_idempotent(queue, item, project=project)
+    if action == "enqueued":
+        queue.remove(got)
+        queue.insert(0, got)
+    return action, got
+
+def enqueue_render_job(proj, source="manual"):
+    """Render job idempotent enqueue: একই content আবার render নয় —
+    চলমান থাকলে সেটাই, হয়ে গেলে আগের ফল। Return (action, job)।"""
+    job = {"id": uuid.uuid4().hex[:8], "kind": "render",
+           "project_id": proj["id"], "topic": proj["topic"],
+           "status": "render queue-তে আছে", "created": now_str(),
+           "source": source, **qe.new_item_fields()}
+    with LOCK:
+        action, got = _enqueue_queue_item(job, project=proj)
+        if action == "return_previous":
+            got["status"] = "আগেই তৈরি — একই content আবার render হয়নি, আগের MP4-ই আছে"
+        elif action == "already_active":
+            got["status"] = got.get("status") or "render queue-তে আছে"
+        save_store(STORE)
+    return action, got
+
+def _render_out_path(proj):
+    """প্রতি project-এর আলাদা render path (duplicate অন্যের MP4 share নয়;
+    content বদলালে নতুন path)।"""
+    digest = qe.project_content_hash(proj)[:8]
+    return BASE / "data" / "renders" / f"{proj['id']}-{digest}.mp4"
+
+def _prepare_render_style(proj):
+    """Render-এর আগে custom style data project-এ বসাও (builtin renderer
+    proj["custom_style"] পড়ে)। ৭২ style id দিয়েই পৌঁছায়।"""
+    custom = _custom_style_by_id(proj.get("style"))
+    if custom:
+        st = dict(custom)
+        try:
+            st.update(_normalize_colors(st))
+        except ValueError:
+            pass  # পুরনো অবৈধ রং: renderer contrast fix করবে, record থাকবে
+        proj["custom_style"] = st
+    return proj
+
+def _render_mp4_chunked(proj, audio_file, out_part):
+    """Builtin render; লম্বা ভিডিও (>৫ মিনিট) chunk ধরে render + concat।
+    Return route note। Chunk না পারলে সৎ exception (ভুয়া সফল নয়)।"""
+    import builtin_render
+    total = sum(float(x["seconds"]) for x in proj["scenes"])
+    if total <= 300:
+        # ffmpeg .part extension দেখে format বোঝে না — temp .mp4-তে render
+        # করে .part-এ সরাও; আসল নাম আসবে atomic finalize-এই।
+        tmp_mp4 = Path(str(out_part) + ".tmp.mp4")
+        builtin_render.render_mp4(proj, audio_file, tmp_mp4)
+        os.replace(tmp_mp4, out_part)
+        return "builtin (Pillow+ffmpeg)"
+    ffmpeg = _ffmpeg_exe()
+    if not ffmpeg:
+        raise RuntimeError("লম্বা ভিডিও chunk render-এর ffmpeg নেই "
+                           "(system/imageio-ffmpeg কোনোটাই নয়)")
+    chunks, cur, cur_total = [], [], 0.0
+    for sc in proj["scenes"]:
+        if cur and cur_total + float(sc["seconds"]) > 300:
+            chunks.append(cur); cur, cur_total = [], 0.0
+        cur.append(sc); cur_total += float(sc["seconds"])
+    if cur:
+        chunks.append(cur)
+    rdir = Path(out_part).parent
+    part_files, elapsed = [], 0.0
+    try:
+        for i, chunk_scenes in enumerate(chunks):
+            chunk_dur = sum(float(x["seconds"]) for x in chunk_scenes)
+            sub = copy.deepcopy(proj)
+            sub["scenes"] = copy.deepcopy(chunk_scenes)
+            chunk_mp4 = rdir / f"{proj['id']}-chunk{i}.mp4"
+            chunk_audio = rdir / f"{proj['id']}-chunk{i}.wav"
+            r = subprocess.run(
+                [ffmpeg, "-y", "-v", "error", "-ss", str(elapsed),
+                 "-t", str(chunk_dur), "-i", str(audio_file),
+                 "-ac", "1", "-ar", "22050", str(chunk_audio)],
+                capture_output=True, text=True, timeout=300)
+            if r.returncode != 0 or not chunk_audio.exists():
+                raise RuntimeError(f"chunk {i + 1} audio কাটা যায়নি: "
+                                   f"{(r.stderr or '')[-200:]}")
+            builtin_render.render_mp4(sub, str(chunk_audio), chunk_mp4)
+            if i == 0 and sub.get("render_design"):
+                proj["render_design"] = sub["render_design"]
+            part_files.append(chunk_mp4)
+            elapsed += chunk_dur
+        list_file = rdir / f"{proj['id']}-chunks.txt"
+        list_file.write_text("".join(f"file '{f.name}'\n" for f in part_files),
+                             encoding="utf-8")
+        r = subprocess.run(
+            [ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0",
+             "-i", str(list_file), "-c", "copy", "-f", "mp4", str(out_part)],
+            capture_output=True, text=True, timeout=600)
+        if r.returncode != 0 or not Path(out_part).exists():
+            raise RuntimeError(f"chunk জোড়া যায়নি: {(r.stderr or '')[-300:]}")
+        return f"builtin chunk render ({len(chunks)} chunk, Pillow+ffmpeg)"
+    finally:
+        for f in part_files:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+        for i in range(len(chunks)):
+            for suffix in (f"-chunk{i}.wav",):
+                try:
+                    (rdir / f"{proj['id']}{suffix}").unlink()
+                except OSError:
+                    pass
+        try:
+            (rdir / f"{proj['id']}-chunks.txt").unlink()
+        except OSError:
+            pass
+
 def run_render_job(job_id):
     """Queue job একবার চালাও (একটা করে, RENDER_LOCK): audio -> render -> MP4।
 
-    ব্যর্থ হলে queue_engine-এর নিয়ম: transient হলে সর্বোচ্চ ৩বার চেষ্টা
-    (অপেক্ষা বাড়ে, অপেক্ষার সময় lock ছাড়া — বাকি queue চলবে);
-    ৩বারের পর/শক্ত ব্যর্থতায় (quota/login) DLQ + alert, পরের item চলবে।
+    v17: rerun-এর আগে partial পরিষ্কার, render .part-এ, শেষে atomic
+    finalize; সফল হলে apply_success(result) + Drive sync queue।
+    ব্যর্থ হলে queue_engine-এর নিয়ম: transient সর্বোচ্চ ৩বার (অপেক্ষা
+    বাড়ে); তারপর/শক্ত ব্যর্থতায় DLQ + alert, পরের item চলবে।
     """
     with RENDER_LOCK:
         with LOCK:
             job = next((q for q in STORE["queue"] if q["id"] == job_id), None)
             proj = next((x for x in STORE["projects"] if job and x["id"] == job["project_id"]), None)
             if not job or not proj or job.get("state") in ("done", "dlq", "running"):
-                return
+                return job
             job["state"] = "running"
             job["status"] = "render চলছে…"; save_store(STORE)
+        out_mp4 = _render_out_path(proj)
+        part = qe.part_path_for(out_mp4)
         try:
             audio = build_project_audio(proj)
-            rdir = BASE / "data" / "renders"; rdir.mkdir(parents=True, exist_ok=True)
-            out_mp4 = rdir / f"{proj['id']}.mp4"
-            # v11 fix: app-এর ভিতরের renderer-ই প্রধান পথ। আগে শুধু Remotion ছিল,
-            # live Render server-এ remotion-template/node নেই বলে MP4 কখনোই হতো না।
+            out_mp4.parent.mkdir(parents=True, exist_ok=True)
+            qe.clean_before_rerun(out_mp4)
+            _prepare_render_style(proj)
             try:
-                import builtin_render
-                builtin_render.render_mp4(proj, audio["mixed_file"], out_mp4)
-                route = "builtin (Pillow+ffmpeg)"
+                route = _render_mp4_chunked(proj, audio["mixed_file"], part)
             except Exception as be:
                 if not (REMOTION_DIR / "package.json").exists():
                     raise RuntimeError(f"builtin render ব্যর্থ: {be}")
                 route = f"remotion (builtin ব্যর্থ: {be})"
-                props = remotion_export(proj)
-                _remotion_render(proj, audio, props, out_mp4)
+                tmp_mp4 = out_mp4.parent / f"{proj['id']}-remotion-tmp.mp4"
+                _remotion_render(proj, audio, remotion_export(proj), tmp_mp4)
+                os.replace(tmp_mp4, part)
+            qe.finalize_output(part, out_mp4)
             q = quality.check_mp4(out_mp4, proj)  # v15 post-render gate
             with LOCK:
                 proj["render"] = {"mp4": str(out_mp4), "size": proj["size"],
+                                  "resolution": RENDER_SIZES.get(proj["size"]),
                                   "bytes": out_mp4.stat().st_size, "at": now_str(),
                                   "route": route, "audio_note": audio["honest_note"],
                                   "voice_route": audio.get("voice_route"),
                                   "voice_plan": audio.get("voice_plan"),
+                                  "render_design": proj.get("render_design"),
                                   "quality": q}
+                proj.pop("render_stale", None)
+                proj["audio"] = {k: audio.get(k) for k in
+                                 ("seconds", "sync_plan", "voice_route",
+                                  "honest_note", "clone_used_scenes",
+                                  "voice_score")}
+                # আসল voice হয়ে গেছে — এখনই voice_score গোনা যায়;
+                # direction আলাদা audio_score হিসেবে
+                if not proj.get("voice_direction"):
+                    vd.direct_project(proj)
+                proj["quality"] = quality_gate(
+                    proj["scenes"], proj.get("research"),
+                    proj.get("packaging"),
+                    voice_score=audio.get("voice_score"),
+                    audio_score=proj["voice_direction"]["score"])
                 job["quality"] = q
                 job["mp4"] = str(out_mp4)
                 if q["pass"]:
-                    qe.apply_success(job)
+                    qe.apply_success(job, result={
+                        "mp4": str(out_mp4), "bytes": out_mp4.stat().st_size,
+                        "project_id": proj["id"], "quality_pass": True})
                     job["status"] = "তৈরি — quality pass, MP4 download করা যাবে"
+                    # Drive sync queue (credential না থাকলে waiting, fake নয়)
+                    item = ds.new_sync_item(proj["id"], out_mp4, proj["topic"])
+                    action, sync_item = ds.enqueue_sync(
+                        STORE.setdefault("drive_queue", []), item)
+                    proj["drive_sync"] = {
+                        "item_id": sync_item["id"], "state": sync_item["state"],
+                        "status": sync_item["status"], "action": action,
+                        "drive_link": sync_item.get("drive_link")}
+                    job["drive_sync"] = dict(proj["drive_sync"])
                 else:
                     # quality FAIL: একই render আবার করে লাভ নেই — DLQ + alert
                     job["state"] = "dlq"; job["alert"] = True
@@ -968,7 +1542,9 @@ def run_render_job(job_id):
                     job["last_error"] = job["alert_reason"]
                     job["status"] = "তৈরি কিন্তু " + job["alert_reason"]
                 save_store(STORE)
+            return job
         except Exception as e:
+            qe.clean_partial_outputs([part])
             with LOCK:
                 qe.apply_failure(job, e)
                 if job["state"] == "retry_wait":
@@ -983,6 +1559,7 @@ def run_render_job(job_id):
             if delay is not None:
                 t = threading.Timer(delay, run_render_job, args=(job_id,))
                 t.daemon = True; t.start()
+            return job
 
 def resume_due_retries():
     """Restart-এর পরও retry_wait item সময় হলে আবার চলবে (DLQ চলবে না)।"""
@@ -998,7 +1575,8 @@ def resume_due_retries():
     return due
 
 def queue_summary():
-    return qe.queue_summary(STORE["queue"], STORE.get("publish_queue", []))
+    return qe.queue_summary(STORE["queue"], STORE.get("publish_queue", []),
+                            STORE.get("drive_queue", []))
 
 def requeue_item(queue_name, item_id):
     """DLQ/retry item হাতে আবার queue-তে (attempts/alert reset)।"""
@@ -1009,6 +1587,11 @@ def requeue_item(queue_name, item_id):
         qe.requeue(item)
         if queue_name == "publish_queue":
             item["status"] = "approved_ready"; item["note"] = "আবার queue-তে দেওয়া হয়েছে।"
+        elif queue_name == "drive_queue":
+            item["state"] = "pending" if ds.drive_config()["configured"] \
+                else "waiting_credential"
+            item["status"] = ds.WAITING_NOTE if item["state"] == "waiting_credential" \
+                else "আবার Drive sync queue-তে দেওয়া হয়েছে"
         else:
             item["status"] = "আবার queue-তে দেওয়া হয়েছে"
         save_store(STORE)
@@ -1026,7 +1609,7 @@ def _remotion_render(proj, audio, props, out_mp4):
         rdir = BASE / "data" / "renders"; rdir.mkdir(parents=True, exist_ok=True)
         props_file = rdir / f"{proj['id']}-props.json"
         props_file.write_text(json.dumps(props, ensure_ascii=False), encoding="utf-8")
-        out_mp4 = rdir / f"{proj['id']}.mp4"
+        out_mp4 = Path(out_mp4)
         comp = COMP_BY_SIZE.get(proj["size"], "Short")
         cmd = ["npx", "remotion", "render", "src/index.ts", comp, str(out_mp4),
                f"--props={props_file}", "--concurrency=2"]
@@ -1049,7 +1632,7 @@ _EVERGREEN = ["ফ্রি AI দিয়ে মোশন ভিডিও ব�
 def _topic_key(t):
     return re.sub(r"[^0-9a-zঀ-৿]+", " ", str(t).lower()).strip()
 def parse_rss_topics(xml_text, source):
-    """RSS XML থেকে title list (namespace-নিরপেক্ষ)।"""
+    """RSS XML থেকে title+link list (namespace-নিরপেক্ষ)। Link-ই evidence।"""
     out = []
     try:
         root = ET.fromstring(xml_text)
@@ -1058,14 +1641,22 @@ def parse_rss_topics(xml_text, source):
     for item in root.iter():
         if item.tag.rsplit("}", 1)[-1] != "item":
             continue
-        title = ""
+        title, link = "", ""
         for child in item:
-            if child.tag.rsplit("}", 1)[-1] == "title" and child.text:
-                title = _html.unescape(child.text).strip(); break
+            tag = child.tag.rsplit("}", 1)[-1]
+            if tag == "title" and child.text and not title:
+                title = _html.unescape(child.text).strip()
+            elif tag == "link" and child.text and not link:
+                link = _html.unescape(child.text).strip()
+            elif tag == "link" and child.get("href") and not link:
+                link = child.get("href").strip()
         # Google News title-এ " - সূত্র" থাকে, কেটে ফেলো
         title = re.sub(r"\s+-\s+[^-]{2,40}$", "", title).strip()
         if 4 <= len(title) <= 160:
-            out.append({"title": title, "source": source})
+            item_out = {"title": title, "source": source}
+            if link.startswith(("http://", "https://")):
+                item_out["url"] = link
+            out.append(item_out)
     return out
 def score_topic(title, rank=0):
     t = title.lower()
@@ -1073,8 +1664,23 @@ def score_topic(title, rank=0):
     score += max(0, 10 - rank)          # উপরের trending = বেশি score
     if any(w in t for w in ("ক্রিকেট","ফুটবল","cricket","football")): score -= 6
     return score
+
+def _annotate_topic_gate(item, rank=0):
+    """Trending item-এ research + topic_gate সিদ্ধান্ত record বসাও।"""
+    rs = ins.research_score(item["title"], item.get("source", ""), rank)
+    item["score"] = score_topic(item["title"], rank)
+    item["research_score"] = rs["score"]
+    item["verdict"] = rs["verdict"]
+    item["research"] = rs
+    item["topic_gate"] = tc.topic_gate(
+        item, score=item["score"], research=rs,
+        evidence_links=[item["url"]] if item.get("url") else None,
+        source=item.get("source"))
+    return item
+
 def fetch_trending(force=False):
-    """Cache ৩০ মিনিট; network ব্যর্থ হলে cache/evergreen — কাজ থামবে না।"""
+    """Cache ৩০ মিনিট; network ব্যর্থ হলে cache/evergreen — কাজ থামবে না।
+    প্রতিটা item-এ url (evidence) + topic_gate সিদ্ধান্ত থাকে।"""
     cache = STORE.get("topics_cache") or {}
     if not force and cache.get("items") and time.time() - cache.get("at", 0) < 1800:
         return cache["items"]
@@ -1088,9 +1694,7 @@ def fetch_trending(force=False):
                 k = _topic_key(it["title"])
                 if k and k not in seen:
                     seen.add(k)
-                    rs = ins.research_score(it["title"], src, rank)
-                    items.append({**it, "score": score_topic(it["title"], rank),
-                                  "research_score": rs["score"], "verdict": rs["verdict"]})
+                    items.append(_annotate_topic_gate(it, rank))
         except Exception:
             continue
     if items:
@@ -1099,37 +1703,74 @@ def fetch_trending(force=False):
             STORE["topics_cache"] = {"at": time.time(), "items": items[:30]}
             save_store(STORE)
         return items[:30]
-    return cache.get("items") or [{"title": t, "source": "evergreen (নেটওয়ার্ক ব্যর্থ)",
-                                   "score": score_topic(t)} for t in _EVERGREEN]
+    if cache.get("items"):
+        return cache["items"]
+    return [_annotate_topic_gate(
+        {"title": t, "source": "evergreen (নেটওয়ার্ক ব্যর্থ)"}, i)
+        for i, t in enumerate(_EVERGREEN)]
+
 def pick_auto_topic():
-    """সেরা score-এর নতুন বিষয়; আগের project/used-এর সাথে dedupe।"""
+    """সেরা বিষয় বাছো topic gate মেনে: reject কখনো নয় (niche-বাইরে
+    bridge ছাড়া reject), evidence link ছাড়া accept নয় — accept না
+    থাকলে সেরা queue বিষয় সতর্কতাসহ (সিদ্ধান্ত record-এ থাকে)।
+    আগের project/used-এর সাথে dedupe।"""
     used = {_topic_key(t) for t in STORE.get("used_topics", [])}
     used |= {_topic_key(p.get("topic", "")) for p in STORE.get("projects", [])}
+    candidates = []
     for it in fetch_trending():
-        if it.get("research_score", 100) < 50:
-            continue  # দুর্বল বিষয় জোর করে নয় (research gate)
+        gate = it.get("topic_gate") or _annotate_topic_gate(dict(it))["topic_gate"]
+        if gate["decision"] == "reject":
+            continue
         title = it["title"]
         topic = title if score_topic(title) >= 5 else f"{title} — সহজ বাংলায় জানুন"
-        if _topic_key(topic) not in used and _topic_key(title) not in used:
-            with LOCK:
-                STORE.setdefault("used_topics", []).append(topic)
-                del STORE["used_topics"][:-200]; save_store(STORE)
-            return {"topic": topic, "source": it["source"], "score": it.get("score", 0),
-                    "research": ins.research_score(title, it["source"]),
-                    "raw_title": title}
+        if _topic_key(topic) in used or _topic_key(title) in used:
+            continue
+        candidates.append((0 if gate["decision"] == "accept" else 1,
+                           -it.get("score", 0), it, topic, gate))
+    candidates.sort(key=lambda x: (x[0], x[1]))
+    if candidates:
+        _rank, _neg, it, topic, gate = candidates[0]
+        with LOCK:
+            STORE.setdefault("used_topics", []).append(topic)
+            del STORE["used_topics"][:-200]; save_store(STORE)
+        return {"topic": topic, "source": it["source"],
+                "score": it.get("score", 0),
+                "research": it.get("research") or
+                    ins.research_score(it["title"], it["source"]),
+                "raw_title": it["title"], "url": it.get("url"),
+                "evidence_links": gate.get("evidence_links") or
+                    ([it["url"]] if it.get("url") else []),
+                "topic_gate": gate,
+                "warning": ("" if gate["decision"] == "accept" else
+                            "topic gate: evidence/score যথেষ্ট নয় বলে accept "
+                            "হয়নি (queue সিদ্ধান্ত) — শক্ত দাবি script-এ "
+                            "truth gate বাদ দেবে।")}
     for t in _EVERGREEN:
         if _topic_key(t) not in used:
+            item = _annotate_topic_gate({"title": t, "source": "evergreen"})
+            if item["topic_gate"]["decision"] == "reject":
+                continue
             with LOCK:
                 STORE.setdefault("used_topics", []).append(t); save_store(STORE)
-            return {"topic": t, "source": "evergreen", "score": score_topic(t), "raw_title": t}
+            return {"topic": t, "source": "evergreen",
+                    "score": item["score"], "raw_title": t,
+                    "research": item["research"],
+                    "evidence_links": [], "topic_gate": item["topic_gate"],
+                    "warning": "evergreen বিষয়, evidence link নেই — accept নয় "
+                               "(queue সিদ্ধান্ত), শক্ত দাবি truth gate বাদ দেবে।"}
     # সব used হলেও থামবে না: তারিখসহ নতুন angle
     topic = f"{_EVERGREEN[0]} — {now_str()[:10]} আপডেট"
-    return {"topic": topic, "source": "evergreen-new-angle", "score": 1, "raw_title": topic}
+    item = _annotate_topic_gate({"title": topic, "source": "evergreen-new-angle"})
+    return {"topic": topic, "source": "evergreen-new-angle",
+            "score": item["score"], "raw_title": topic,
+            "research": item["research"], "evidence_links": [],
+            "topic_gate": item["topic_gate"],
+            "warning": "evidence link নেই — accept নয় (queue সিদ্ধান্ত)।"}
 
 
 # ---------- Publish queue: একবার batch approve, তারপর serially সময়মতো ----------
-# সৎ gate: YouTube/Facebook এখনো যুক্ত নয় (env token নেই) — তাই publish হবে না,
-# item "ready" হয়ে অপেক্ষা করবে। যুক্ত হলেই একই queue থেকে serially যাবে।
+# সৎ gate: শুধু rendered + quality-pass project approve হবে। YouTube/Facebook
+# token থাকলেও আসল publisher code এখনো নেই — waiting_publisher, fake done নয়।
 def publish_connected():
     return {"youtube": bool(os.environ.get("YT_REFRESH_TOKEN", "").strip()),
             "facebook": bool(os.environ.get("FB_PAGE_TOKEN", "").strip())}
@@ -1147,53 +1788,126 @@ def _publish_slots(times, count):
                 if len(slots) >= count: break
         day += 1
     return slots
-def approve_batch(times=None, platform="both", project_ids=None):
-    """সব/বাছা project একবারে Final OK + publish queue-তে serial সাজানো।"""
-    times = times or [t["time"] for t in STORE["triggers"] if t.get("enabled", True)] or ["19:30", "21:00"]
+
+def project_approve_ready(proj):
+    """Approve gate: render হয়েছে + MP4 file আছে + post-render quality pass।"""
+    reasons = []
+    render = proj.get("render") or {}
+    if proj.get("render_stale"):
+        reasons.append("edit-এর পর render stale — আবার render করো")
+    if not render.get("mp4"):
+        reasons.append("এখনো render হয়নি")
+    elif not Path(render["mp4"]).exists() or Path(render["mp4"]).stat().st_size == 0:
+        reasons.append("render MP4 file নেই/খালি")
+    quality = render.get("quality") or {}
+    if not quality.get("pass"):
+        reasons.append("post-render quality pass হয়নি"
+                       + (": " + "; ".join(quality.get("failures") or [])
+                          if quality.get("failures") else ""))
+    return (not reasons), reasons
+
+def approve_batch_detailed(times=None, platform="both", project_ids=None):
+    """শুধু rendered+quality-pass project Final OK + publish queue (serial,
+    idempotent)। বাকিরা skipped, কারণসহ — চুপচাপ approve নয়।"""
+    if platform not in ("both", "youtube", "facebook"):
+        raise ValueError("platform হতে হবে both/youtube/facebook")
+    times = [t for t in (times or []) if qe.parse_hhmm(str(t))] or \
+        [t["time"] for t in STORE["triggers"]
+         if t.get("enabled", True) and qe.parse_hhmm(t.get("time", ""))] or \
+        ["19:30", "21:00"]
+    made, skipped = [], []
     with LOCK:
-        projects = [x for x in STORE["projects"] if not project_ids or x["id"] in project_ids]
+        projects = [x for x in STORE["projects"]
+                    if not project_ids or x["id"] in project_ids]
         queued_ids = {q["project_id"] for q in STORE.setdefault("publish_queue", [])
-                      if q["status"] in ("approved_ready", "ready_waiting_connection")}
-        todo = [x for x in projects if x["id"] not in queued_ids]
+                      if q.get("status") in ("approved_ready",
+                                             "ready_waiting_connection",
+                                             "waiting_publisher")}
+        todo = []
+        for proj in projects:
+            if proj["id"] in queued_ids:
+                skipped.append({"project_id": proj["id"], "topic": proj["topic"],
+                                "reasons": ["আগেই publish queue-তে আছে"]})
+                continue
+            ready, reasons = project_approve_ready(proj)
+            if not ready:
+                skipped.append({"project_id": proj["id"], "topic": proj["topic"],
+                                "reasons": reasons})
+                continue
+            todo.append(proj)
         slots = _publish_slots(times, len(todo))
-        made = []
         for proj, slot in zip(todo, slots):
-            proj["stage"] = "final_ok"; proj["updated"] = now_str()
-            item = {"id": uuid.uuid4().hex[:8], "project_id": proj["id"], "topic": proj["topic"],
-                    "platform": platform, "publish_at": slot.strftime("%Y-%m-%d %H:%M"),
-                    "status": "approved_ready", "approved_at": now_str(), "note": "",
-                    **qe.new_item_fields()}
-            STORE["publish_queue"].append(item); made.append(item)
+            item = {"id": uuid.uuid4().hex[:8], "kind": "publish",
+                    "project_id": proj["id"], "topic": proj["topic"],
+                    "platform": platform,
+                    "publish_at": slot.strftime("%Y-%m-%d %H:%M"),
+                    "status": "approved_ready", "approved_at": now_str(),
+                    "note": "", **qe.new_item_fields()}
+            item["idempotency_key"] = qe.idempotency_key(
+                proj["id"], "publish",
+                content={"platform": platform,
+                         "content": qe.project_content_hash(proj)})
+            action, got = _enqueue_queue_item(item, project=proj,
+                                              queue_name="publish_queue")
+            if action == "enqueued":
+                proj["stage"] = "final_ok"; proj["updated"] = now_str()
+                made.append(got)
+            else:
+                skipped.append({"project_id": proj["id"], "topic": proj["topic"],
+                                "reasons": ["একই content আগেই publish queue-তে/"
+                                            "হয়ে গেছে (duplicate নয়)"]})
         STORE["publish_queue"].sort(key=lambda q: q["publish_at"])
         save_store(STORE)
-    return made, times
+    return {"approved": made, "skipped": skipped, "times": times}
+
+def approve_batch(times=None, platform="both", project_ids=None):
+    out = approve_batch_detailed(times, platform, project_ids)
+    return out["approved"], out["times"]
+
 def _publish_attempt(q, conn):
-    """একটা publish item-এর চেষ্টা। ব্যর্থ হলে exception — retry/DLQ উপরে।"""
+    """একটা publish item-এর চেষ্টা। Token না থাকলে waiting_connection;
+    token থাকলেও publisher code না থাকলে waiting_publisher — কোনো
+    অবস্থাতেই fake done/published নয়।"""
     need = ["youtube", "facebook"] if q["platform"] == "both" else [q["platform"]]
-    missing = [n for n in need if not conn[n]]
+    missing = [n for n in need if not conn.get(n)]
     if missing:
         q["status"] = "ready_waiting_connection"; q["state"] = "waiting"
         q["note"] = ("সময় হয়েছে, ভিডিও ready — কিন্তু " + "/".join(missing) +
                      " এখনো যুক্ত নয়, তাই publish হয়নি। যুক্ত হলেই এই queue থেকে যাবে।")
-    else:
-        q["status"] = "ready_to_publish"; qe.apply_success(q)
-        q["note"] = "যুক্ত আছে, publisher চালু হলেই যাবে।"
+    elif not PUBLISHER_IMPLEMENTED:
+        q["status"] = "waiting_publisher"; q["state"] = "waiting"
+        q["note"] = ("Token যুক্ত আছে, কিন্তু আসল publisher (upload code) এখনো "
+                     "যুক্ত নয় — তাই publish হয়নি, ভুয়া done দেখানো হচ্ছে না। "
+                     "Publisher এলে এই queue থেকেই serially যাবে।")
+    else:  # ভবিষ্যতে publisher এলে এখানে আসল upload বসবে
+        q["status"] = "waiting_publisher"; q["state"] = "waiting"
+        q["note"] = "Publisher চালু হলেই যাবে।"
 
 def publish_due_check():
-    """সময় হলে serially একটা করে সফল item; একটা ব্যর্থ হলে retry/DLQ-তে সরিয়ে
-    পরের due item চলবে — পুরো queue আটকাবে না। যুক্ত না থাকলে সৎ ready-অপেক্ষা।"""
+    """সময় হলে serially একটা item; ব্যর্থ হলে retry/DLQ-তে সরিয়ে পরের
+    due item চলবে — পুরো queue আটকাবে না।"""
     now = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
     conn = publish_connected(); acted = []
     with LOCK:
         for q in sorted(STORE.get("publish_queue", []), key=lambda x: x["publish_at"]):
-            if q["status"] != "approved_ready" or q["publish_at"] > now:
+            if q["publish_at"] > now:
+                continue
+            if q["status"] == "ready_waiting_connection":
+                need = ["youtube", "facebook"] if q["platform"] == "both" \
+                    else [q["platform"]]
+                if not all(conn.get(n) for n in need):
+                    continue  # এখনো যুক্ত নয়, অপেক্ষাই সৎ অবস্থা
+            elif q["status"] == "waiting_publisher":
+                if not PUBLISHER_IMPLEMENTED:
+                    continue
+            elif q["status"] != "approved_ready":
                 continue
             if q.get("state") == "retry_wait" and not qe.is_due(q):
-                continue  # অপেক্ষার সময় হয়নি; বাকিরা চলুক
+                continue
             try:
                 _publish_attempt(q, conn)
                 acted.append(q)
-                break  # serial: একবারে একটা সফল/অপেক্ষমাণ item
+                break  # serial: একবারে একটা item
             except Exception as e:
                 qe.apply_failure(q, e)
                 if q["state"] == "dlq":
@@ -1203,7 +1917,7 @@ def publish_due_check():
                     q["note"] = (f"publish ব্যর্থ (চেষ্টা {q['attempts']}/{qe.MAX_ATTEMPTS}): {e} "
                                  f"— {q['retry_delay_seconds']} সেকেন্ড পর আবার চেষ্টা হবে")
                 acted.append(q)
-                continue  # ব্যর্থ item সরলো, পরের due item এখনই চলবে
+                continue
         if acted: save_store(STORE)
     return acted
 def _fmt_publish_queue():
@@ -1212,43 +1926,264 @@ def _fmt_publish_queue():
     conn = publish_connected()
     head = "Publish queue (serial): "
     body = " · ".join(f"{x['publish_at']} {x['topic'][:30]} [{x['status']}]" for x in q[:8])
-    tail = "" if all(conn.values()) else " YouTube/Facebook যুক্ত না হওয়া পর্যন্ত ready হয়ে অপেক্ষা করবে, publish হবে না।"
+    if not all(conn.values()):
+        tail = " YouTube/Facebook যুক্ত না হওয়া পর্যন্ত ready হয়ে অপেক্ষা করবে, publish হবে না।"
+    elif not PUBLISHER_IMPLEMENTED:
+        tail = " Token থাকলেও আসল publisher এখনো যুক্ত নয় — waiting_publisher, publish হয়নি।"
+    else:
+        tail = ""
     return head + body + tail
 
-# ---------- Trigger scheduler (Asia/Dhaka) ----------
-def scheduler():
-    fired = set()
-    while True:
-        try:
-            now = datetime.now(TZ)
-            hm, day = now.strftime("%H:%M"), now.strftime("%Y-%m-%d")
-            for tr in list(STORE["triggers"]):
-                key = (tr["id"], day, hm)
-                if tr.get("enabled", True) and tr.get("time") == hm and key not in fired:
-                    fired.add(key)
-                    run_trigger(tr)
-            publish_due_check()
-            resume_due_retries()
-        except Exception:
-            pass
-        time.sleep(20)
-
-def run_trigger(tr):
+# ---------- Trigger / scheduler / catch-up / wake (Asia/Dhaka) ----------
+def run_trigger(tr, slot=None):
+    """Trigger পূর্ণ পথ: topic (auto হলে topic gate) -> project (truth gate)
+    -> render queue। শুধু video-package নয়; publish Final OK ছাড়া নয়।"""
     made = []
     for i in range(max(1, min(10, int(tr.get("count", 1))))):
-        # বিষয় খালি/auto হলে trending থেকে নিজে বাছে (প্রতিটা ভিডিওতে আলাদা, dedupe)
-        topic = tr.get("topic") or pick_auto_topic()["topic"]
-        p = create_project(topic, tr.get("kind", "motion"), tr.get("video_type", "tutorial"),
-                           tr.get("size", "9:16"), tr.get("style", "neon-circuit"),
-                           tr.get("emotion", "উৎসাহী"), int(tr.get("seconds", 30)),
-                           source=f"trigger {tr.get('time','')}")
+        picked = None
+        if not str(tr.get("topic") or "").strip() or \
+                str(tr.get("topic")).strip().lower() == "auto":
+            picked = pick_auto_topic()
+            topic = picked["topic"]
+            sources = picked.get("evidence_links") or []
+            topic_info = picked
+        else:
+            topic = tr["topic"]
+            sources = tr.get("evidence_links") or tr.get("sources") or \
+                ([tr["url"]] if tr.get("url") else [])
+            topic_info = {"topic_gate": {
+                "decision": "manual", "evidence_links": list(sources),
+                "reasons": ["নিজে বাছা trigger বিষয় — auto gate নয়, "
+                            "script-এ truth gate চলবে"]}}
+        p = create_project(topic, tr.get("kind", "motion"),
+                           tr.get("video_type", "tutorial"),
+                           tr.get("size", "9:16"), tr.get("style", "auto"),
+                           tr.get("emotion", "উৎসাহী"),
+                           int(tr.get("seconds", 30)),
+                           source=f"trigger {tr.get('time','')}",
+                           sources=sources, topic_info=topic_info)
         made.append(p["id"])
         with LOCK:
-            STORE["queue"].insert(0, {"id": uuid.uuid4().hex[:8], "kind": "video-package",
+            _enqueue_queue_item({
+                "id": uuid.uuid4().hex[:8], "kind": "video-package",
                 "project_id": p["id"], "topic": p["topic"],
-                "status": "তৈরি — তাহসানের OK-এর জন্য অপেক্ষা", "created": now_str()})
+                "status": "তৈরি — তাহসানের OK-এর জন্য অপেক্ষা",
+                "created": now_str(), **qe.new_item_fields()}, project=p)
             save_store(STORE)
+        # voice/render queue পর্যন্ত: scheduler render job তুলবে
+        enqueue_render_job(p, source=f"trigger {tr.get('time','')}")
+    with LOCK:
+        tr["last_run_at"] = now_str()
+        tr["last_made_project_ids"] = made
+        if slot:
+            tr["last_slot_run"] = slot
+        save_store(STORE)
     return made
+
+def run_catchup_job(job):
+    """একটা missed trigger slot serially চালাও (run_trigger দিয়ে)।"""
+    with LOCK:
+        tr = qe.trigger_for_job(STORE["triggers"], job)
+        if job.get("state") in ("done", "dlq", "running"):
+            return job
+        job["state"] = "running"
+        job["status"] = "catch-up trigger চলছে…"
+        save_store(STORE)
+    try:
+        if not tr:
+            raise RuntimeError("catch-up trigger আর নেই (মুছে গেছে)")
+        made = run_trigger(tr, slot=job.get("slot"))
+        with LOCK:
+            qe.apply_success(job, result={"made_project_ids": made,
+                                          "slot": job.get("slot")})
+            job["status"] = f"catch-up শেষ — {len(made)}টা ভিডিও render queue-তে"
+            save_store(STORE)
+    except Exception as e:
+        with LOCK:
+            qe.apply_failure(job, e)
+            job["status"] = (f"catch-up ব্যর্থ: {job.get('alert_reason') or e}")
+            save_store(STORE)
+    return job
+
+def run_ai_retry_job(item):
+    """ai-retry item: AI key/quota এলে draft আবার AI দিয়ে বানাও।
+    Key না থাকলে attempts না পুড়িয়ে waiting (১ ঘণ্টা পর আবার দেখবে)।"""
+    with LOCK:
+        proj = next((x for x in STORE["projects"]
+                     if x["id"] == item.get("project_id")), None)
+        if not proj:
+            qe.apply_failure(item, RuntimeError("ai-retry project নেই"))
+            item["status"] = "⚠ DLQ: " + item["alert_reason"]
+            save_store(STORE)
+            return item
+        if not _keyed_providers():
+            item["state"] = "waiting"
+            item["status"] = "অপেক্ষা — AI key নেই, key এলে আবার চেষ্টা হবে"
+            item["next_retry_at"] = time.time() + 3600
+            save_store(STORE)
+            return item
+        item["state"] = "running"
+        item["status"] = "AI দিয়ে আবার draft চেষ্টা চলছে…"
+        save_store(STORE)
+    gen = generate_with_truth(proj["topic"], proj["kind"], proj["video_type"],
+                              proj["emotion"], proj.get("duration_seconds", 30),
+                              sources=proj.get("sources") or [])
+    with LOCK:
+        if gen["fallback"]:
+            err = "; ".join(a["result"] for a in gen["attempts"]
+                            if "ব্যর্থ" in a["result"]) or "AI এখনো পাওয়া যায়নি"
+            qe.apply_failure(item, RuntimeError(err))
+            item["status"] = (f"AI আবার ব্যর্থ (চেষ্টা {item['attempts']}/"
+                              f"{qe.MAX_ATTEMPTS}): {err}")
+        else:
+            scenes, info = expand_to_duration(
+                gen["scenes"], proj["topic"],
+                proj.get("duration_seconds", 30), proj["emotion"],
+                proj["video_type"], proj["kind"],
+                sources=proj.get("sources") or [], return_info=True)
+            proj["scenes"] = scenes
+            proj["script"] = " ".join(x["voice_line"] for x in scenes)
+            proj["ai_used"] = gen["used"]
+            proj["ai_attempts"] = gen["attempts"]
+            proj["truth"] = gen["truth"]
+            proj["duration_plan"] = info
+            proj["packaging"] = ins.packaging_for(
+                proj["topic"], scenes, proj.get("duration_seconds", 30),
+                proj["video_type"])
+            proj["prompt_pack"] = build_prompt_pack(proj["topic"], scenes)
+            proj["packaging"]["prompt_pack_ready"] = True
+            proj["packaging"]["prompt_pack_count"] = proj["prompt_pack"]["count"]
+            proj.pop("render", None); proj.pop("audio", None)
+            proj["render_stale"] = True
+            if proj.get("stage") == "final_ok":
+                proj["stage"] = "scene"
+            vd.direct_project(proj)
+            proj["quality"] = quality_gate(
+                scenes, proj.get("research"), proj["packaging"],
+                audio_score=proj["voice_direction"]["score"])
+            proj["total_seconds"] = round(sum(x["seconds"] for x in scenes), 1)
+            proj["updated"] = now_str()
+            qe.apply_success(item, result={"ai_used": gen["used"],
+                                           "project_id": proj["id"]})
+            item["status"] = f"AI draft তৈরি হয়েছে ({gen['used']}) — render queue-তে যাবে"
+        save_store(STORE)
+    if item.get("state") == "done":
+        enqueue_render_job(proj, source="ai-retry")
+    return item
+
+def scheduler_tick(now=None):
+    """এক tick-এর সব কাজ, প্রতিটা আলাদা try-তে: একটা ব্যর্থ হলে বাকি
+    বাদ নয়। Return actions dict (test-এ যাচাই করা যায়)।"""
+    now = qe.coerce_now(now)
+    actions = {"triggers_fired": [], "catchup_enqueued": [],
+               "catchup_ran": None, "ai_retry_ran": None,
+               "render_started": None, "publish_acted": 0,
+               "drive_sync": None, "errors": []}
+    def step(name, fn):
+        try:
+            return fn()
+        except Exception as e:
+            actions["errors"].append(f"{name}: {type(e).__name__}: {e}"[:240])
+            return None
+    # ১) ঠিক সময়ের trigger
+    def due_triggers():
+        hm = now.strftime("%H:%M")
+        for tr in list(STORE["triggers"]):
+            if not tr.get("enabled", True) or tr.get("time") != hm:
+                continue
+            slot_dt = now.replace(second=0, microsecond=0)
+            if tr.get("last_fired_slot") == qe.fmt_dt(slot_dt):
+                continue
+            with LOCK:
+                qe.mark_trigger_fired(tr, slot_dt, now=now)
+                save_store(STORE)
+            try:
+                run_trigger(tr, slot=qe.fmt_dt(slot_dt))
+                actions["triggers_fired"].append(tr["id"])
+            except Exception as e:
+                with LOCK:
+                    tr["last_error"] = f"{type(e).__name__}: {e}"[:240]
+                    save_store(STORE)
+                actions["errors"].append(f"trigger {tr['id']}: {e}"[:240])
+    step("triggers", due_triggers)
+    # ২) missed slot catch-up queue + serially একটা চালাও
+    def catchup():
+        with LOCK:
+            status = qe.handle_wake(STORE["triggers"], STORE["queue"],
+                                    STORE.get("publish_queue", []), now=now)
+            actions["catchup_enqueued"] = status["catchup_enqueued"]
+            save_store(STORE)
+        job = qe.next_serial_job(STORE["queue"], now=now)
+        if job:
+            run_catchup_job(job)
+            actions["catchup_ran"] = job["id"]
+    step("catchup", catchup)
+    # ৩) ai-retry due item একটা
+    def ai_retry():
+        item = next((x for x in STORE["queue"]
+                     if x.get("kind") == "ai-retry"
+                     and x.get("state") in ("queued", "retry_wait", "waiting")
+                     and qe.is_due(x, now.timestamp())), None)
+        if item:
+            run_ai_retry_job(item)
+            actions["ai_retry_ran"] = item["id"]
+    step("ai_retry", ai_retry)
+    # ৪) queue-render run:false job scheduler তুলবে (একটা করে, thread-এ)
+    def render_pick():
+        if any(x.get("kind") == "render" and x.get("state") == "running"
+               for x in STORE["queue"]):
+            return
+        job = next((x for x in reversed(STORE["queue"])
+                    if x.get("kind") == "render"
+                    and x.get("state") in ("queued", "retry_wait")
+                    and qe.is_due(x, now.timestamp())), None)
+        if job:
+            threading.Thread(target=run_render_job, args=(job["id"],),
+                             daemon=True).start()
+            actions["render_started"] = job["id"]
+    step("render", render_pick)
+    # ৫) publish due
+    def publish():
+        actions["publish_acted"] = len(publish_due_check())
+    step("publish", publish)
+    # ৬) Drive sync একটা (credential না থাকলে waiting-ই থাকবে)
+    def drive():
+        item = ds.run_next_sync(STORE.setdefault("drive_queue", []))
+        if item:
+            actions["drive_sync"] = {"id": item["id"], "state": item["state"]}
+            with LOCK:
+                proj = next((x for x in STORE["projects"]
+                             if x["id"] == item.get("project_id")), None)
+                if proj:
+                    proj["drive_sync"] = {
+                        "item_id": item["id"], "state": item["state"],
+                        "status": item["status"],
+                        "drive_link": item.get("drive_link")}
+                save_store(STORE)
+    step("drive", drive)
+    return actions
+
+def handle_wake_request(token=None, run_tick=True):
+    """GET /api/wake-এর logic: token যাচাই, missed slot catch-up queue,
+    save; তারপর tick thread-এ serial কাজ শুরু। Return (code, dict)।"""
+    if not qe.wake_authorized(token):
+        return 401, {"error": "wake token ঠিক নয়"}
+    with LOCK:
+        status = qe.handle_wake(STORE["triggers"], STORE["queue"],
+                                STORE.get("publish_queue", []))
+        save_store(STORE)
+    status["drive_sync"] = ds.sync_summary(STORE.get("drive_queue", []))
+    if run_tick:
+        threading.Thread(target=scheduler_tick, daemon=True).start()
+    return 200, status
+
+def scheduler():
+    while True:
+        try:
+            scheduler_tick()
+        except Exception:
+            pass  # tick-এর ভিতরে প্রতিটা ধাপ আলাদা try-তে আছে
+        time.sleep(20)
 
 
 # ---------- সহজ Assistant: বাংলা chat/voice command বুঝে নিজে কাজ করে ----------
@@ -1416,15 +2351,30 @@ def assistant_command(raw, confirmed=False):
             return _reply("Approve করার মতো ভিডিও নেই — আগে একটা ভিডিও বানাই?", action="approve_none")
         platform = "youtube" if "youtube" in t or "ইউটিউব" in t else ("facebook" if "facebook" in t or "ফেসবুক" in t else "both")
         only_last = _has(t, "শেষ ভিডিও", "এই ভিডিও", "এটা")
-        made, used = approve_batch(times or None, platform,
+        out = approve_batch_detailed(times or None, platform,
                                    [STORE["projects"][0]["id"]] if only_last else None)
+        made, used, skipped = out["approved"], out["times"], out["skipped"]
+        skip_note = ""
+        if skipped:
+            skip_note = (" Approve হয়নি " + str(len(skipped)) + "টা: "
+                         + "; ".join(f"{x['topic'][:30]} ({', '.join(x['reasons'])})"
+                                     for x in skipped[:3]) + "।")
         if not made:
-            return _reply("সব ভিডিও আগেই approve হয়ে queue-তে আছে। " + _fmt_publish_queue(), action="publish_queue")
+            return _reply("কোনো ভিডিও approve হয়নি — শুধু rendered + quality-pass "
+                          "ভিডিওই approve হবে।" + skip_note + " " + _fmt_publish_queue(),
+                          action="approve_not_ready",
+                          data={"approved": 0, "skipped": skipped})
         conn = publish_connected()
-        honest = "" if all(conn.values()) else " সৎ কথা: YouTube/Facebook এখনো যুক্ত নয়, তাই সময় হলে ready হয়ে অপেক্ষা করবে — যুক্ত হলেই এই queue থেকে একটা করে যাবে, তোমাকে আর approve করতে হবে না।"
+        if not all(conn.values()):
+            honest = " সৎ কথা: YouTube/Facebook এখনো যুক্ত নয়, তাই সময় হলে ready হয়ে অপেক্ষা করবে — যুক্ত হলেই এই queue থেকে একটা করে যাবে, তোমাকে আর approve করতে হবে না।"
+        elif not PUBLISHER_IMPLEMENTED:
+            honest = " সৎ কথা: token থাকলেও আসল publisher এখনো যুক্ত নয়, তাই waiting_publisher হয়ে থাকবে — publish হয়নি।"
+        else:
+            honest = ""
         return _reply(f"✅ একবারে {len(made)}টা ভিডিও approve করে publish queue-তে সাজিয়েছি ({', '.join(used)}-এ একটা করে, serially)। "
-                      + _fmt_publish_queue() + honest,
-                      action="publish_approved", data={"approved": len(made), "times": used})
+                      + _fmt_publish_queue() + honest + skip_note,
+                      action="publish_approved",
+                      data={"approved": len(made), "times": used, "skipped": skipped})
     if wants_publish and wants_list:
         return _reply(_fmt_publish_queue(), action="publish_queue")
     if wants_publish:
@@ -1434,14 +2384,37 @@ def assistant_command(raw, confirmed=False):
 
     # --- Full app control: render/audio/open/duplicate/backup/queue/trigger run ---
     last = STORE["projects"][0] if STORE["projects"] else None
-    if _has(t, "render", "mp4 বানাও", "ভিডিও download"):
+    if _has(t, "download", "ডাউনলোড"):
+        # download বললে download-এর পথ, render নয়
+        if not last:
+            return _reply("Download করার ভিডিও নেই।", action="download_none")
+        render = last.get("render") or {}
+        if render.get("mp4") and Path(render["mp4"]).exists():
+            url = f"/api/projects/{last['id']}/mp4"
+            return _reply(f"⬇ MP4 তৈরি আছে: {url} — এই link-এ চাপলেই "
+                          f"“{last['topic'][:50]}” download হবে।",
+                          action="download_ready",
+                          data={"project_id": last["id"], "download_url": url})
+        return _reply("MP4 এখনো তৈরি হয়নি, তাই download-এর link নেই। "
+                      "আগে বলো “render করো”, তৈরি হলে download link দেবো।",
+                      action="download_not_ready",
+                      data={"project_id": last["id"]})
+    if _has(t, "render", "mp4 বানাও"):
         if not last: return _reply("Render করার ভিডিও নেই।", action="render_none")
-        job = {"id": uuid.uuid4().hex[:8], "kind": "render", "project_id": last["id"],
-               "topic": last["topic"], "status": "render queue-তে আছে", "created": now_str(),
-               **qe.new_item_fields()}
-        with LOCK: STORE["queue"].insert(0, job); save_store(STORE)
-        threading.Thread(target=run_render_job, args=(job["id"],), daemon=True).start()
-        return _reply(f"🎞 “{last['topic'][:50]}” render শুরু করেছি। শেষ হলে MP4 download করা যাবে।",
+        action, job = enqueue_render_job(last, source="assistant")
+        if action == "return_previous":
+            return _reply(f"🎞 “{last['topic'][:50]}” আগেই তৈরি — একই content "
+                          "আবার render করিনি। Download: "
+                          f"/api/projects/{last['id']}/mp4",
+                          action="render_already_done",
+                          data={"project_id": last["id"],
+                                "download_url": f"/api/projects/{last['id']}/mp4"})
+        if action == "enqueued":
+            threading.Thread(target=run_render_job, args=(job["id"],),
+                             daemon=True).start()
+        return _reply(f"🎞 “{last['topic'][:50]}” render "
+                      + ("শুরু করেছি" if action == "enqueued" else "আগেই queue-তে আছে")
+                      + "। শেষ হলে MP4 download করা যাবে।",
                       action="render_started", data={"project_id": last["id"], "tab": "video"})
     if _has(t, "voice বানাও", "audio বানাও", "গান বসাও", "music বসাও"):
         if not last: return _reply("ভিডিও নেই।", action="audio_none")
@@ -1460,11 +2433,10 @@ def assistant_command(raw, confirmed=False):
                       data={"project_id": last["id"], "tab": "video"})
     if _has(t, "কপি করো", "duplicate"):
         if not last: return _reply("কপি করার ভিডিও নেই।", action="dup_none")
-        import copy as _copy
-        q = _copy.deepcopy(last); q["id"] = uuid.uuid4().hex[:10]
-        q["topic"] += " (কপি)"; q["created"] = q["updated"] = now_str()
-        with LOCK: STORE["projects"].insert(0, q); save_store(STORE)
-        return _reply(f"✅ কপি হয়েছে: “{q['topic'][:60]}”।", action="duplicated", data={"project_id": q["id"]})
+        q = duplicate_project(last)
+        return _reply(f"✅ কপি হয়েছে: “{q['topic'][:60]}”। কপির নিজের render "
+                      "আলাদা হবে, আগের MP4 share হবে না।",
+                      action="duplicated", data={"project_id": q["id"]})
     if wants_delete and _has(t, "ভিডিও", "project", "প্রজেক্ট") and not wants_trigger:
         if not last: return _reply("মুছার ভিডিও নেই।", action="delete_none")
         if not confirmed:
@@ -1485,7 +2457,9 @@ def assistant_command(raw, confirmed=False):
         if not STORE["triggers"]: return _reply("Trigger নেই — আগে time সেট করো।", action="trigger_none")
         tr = next((x for x in STORE["triggers"] if x["time"] in times), STORE["triggers"][0])
         made = run_trigger(tr)
-        return _reply(f"✅ {tr['time']}-এর trigger এখনই চালিয়েছি, {len(made)}টা ভিডিও তৈরি।",
+        return _reply(f"✅ {tr['time']}-এর trigger এখনই চালিয়েছি, {len(made)}টা "
+                      "ভিডিও তৈরি হয়ে render queue-তে গেছে। Publish তোমার "
+                      "Final OK ছাড়া হবে না।",
                       action="trigger_ran", data={"made": made})
     if _has(t, "trigger বন্ধ", "trigger চালু", "pause", "resume"):
         on = _has(t, "চালু", "resume")
@@ -1499,8 +2473,13 @@ def assistant_command(raw, confirmed=False):
         d = BASE / "data" / "backups"; d.mkdir(parents=True, exist_ok=True)
         f = d / f"store-{datetime.now(TZ).strftime('%Y%m%d-%H%M%S')}.json"
         with LOCK: f.write_text(json.dumps(STORE, ensure_ascii=False, indent=1), encoding="utf-8")
-        return _reply(f"✅ Backup নিয়েছি ({len(STORE['projects'])} project, {len(STORE['triggers'])} trigger)।",
-                      action="backup")
+        return _reply(f"✅ Backup নিয়েছি ({len(STORE['projects'])} project, "
+                      f"{len(STORE['triggers'])} trigger)। সৎ সতর্কতা: backup "
+                      "server-এর disk-এ আছে, redeploy-এ মুছতে পারে — "
+                      "/api/store/export link থেকে download করে ফোনে রেখে দাও।",
+                      action="backup",
+                      data={"download_url": "/api/store/export",
+                            "backup_file": f.name})
     if _has(t, "আওয়াজ বাড়াও", "জোরে বলো", "volume বাড়াও"):
         return _reply("🔊 আওয়াজ বাড়িয়ে দিলাম, এখন জোরে স্পষ্ট শুনবে।", action="voice_volume",
                       data={"client_action": "volume_up"})
@@ -1604,17 +2583,31 @@ def assistant_command(raw, confirmed=False):
         topic = re.sub(r"\b(কার্টুন|motion|tutorial|news|story|list|documentary|advertising)\b", "", topic).strip(" -") or topic
         p = create_project(topic[:200], kind or d["kind"], vtype or d["video_type"], d["size"],
                            "auto", emotion or d["emotion"], seconds or d["seconds"], source="assistant",
-                           voice_style=_vstyle or d.get("voice_style", "auto"))
+                           voice_style=_vstyle or d.get("voice_style", "auto"),
+                           sources=(picked.get("evidence_links") if picked else None),
+                           topic_info=picked)
         with LOCK:
-            STORE["queue"].insert(0, {"id": uuid.uuid4().hex[:8], "kind": "video-package",
+            _enqueue_queue_item({"id": uuid.uuid4().hex[:8], "kind": "video-package",
                 "project_id": p["id"], "topic": p["topic"],
-                "status": "তৈরি — তাহসানের OK-এর জন্য অপেক্ষা", "created": now_str()})
+                "status": "তৈরি — তাহসানের OK-এর জন্য অপেক্ষা", "created": now_str(),
+                **qe.new_item_fields()}, project=p)
             save_store(STORE)
+        truth_note = ""
+        if p.get("truth", {}).get("dropped"):
+            truth_note = (f" Truth gate-এ {len(p['truth']['dropped'])}টা unverified "
+                          "দাবি বাদ গেছে।")
+        warn_note = ""
+        if picked and picked.get("warning"):
+            warn_note = " " + picked["warning"]
+        if p.get("duration_plan", {}).get("warnings"):
+            warn_note += " " + p["duration_plan"]["warnings"][0]
         return _reply(f"✅ ভিডিও তৈরি: “{p['topic']}” — {len(p['scenes'])} scene, emotion {p['emotion']}, "
                       f"AI: {p['ai_used']}" + (f", বিষয় এসেছে {picked['source']} থেকে" if picked else "") +
-                      f", quality {p['quality']['score']}/100, দৈর্ঘ্য {p['total_seconds']:.0f} সেকেন্ড। "
+                      f", quality {p['quality']['score']}/100, দৈর্ঘ্য {p['duration_seconds']} সেকেন্ড "
+                      f"(scene মোট {p['total_seconds']:.0f} সেকেন্ড)। "
                       + (p["render_estimate"]["note"] + " " if p["duration_seconds"] > 60 else "")
-                      + "Queue-তে আছে, তোমার OK-এর জন্য অপেক্ষা।",
+                      + "Queue-তে আছে, তোমার OK-এর জন্য অপেক্ষা।"
+                      + truth_note + warn_note,
                       action="video_created", data={"project_id": p["id"], "topic": p["topic"],
                       "scenes": len(p["scenes"]), "ai_used": p["ai_used"]})
 
@@ -1647,13 +2640,25 @@ def assistant_command(raw, confirmed=False):
     if _has(t, "packaging", "title দেখাও", "tags", "ট্যাগ", "thumbnail"):
         if not STORE["projects"]:
             return _reply("আগে একটা ভিডিও বানাও, তারপর title/tags/thumbnail দেখাবো।", action="packaging_none")
-        pk = STORE["projects"][0].get("packaging") or ins.packaging_for(
-            STORE["projects"][0]["topic"], STORE["projects"][0]["scenes"],
-            STORE["projects"][0].get("duration_seconds", 30))
+        proj0 = STORE["projects"][0]
+        pk = proj0.get("packaging") or ins.packaging_for(
+            proj0["topic"], proj0["scenes"], proj0.get("duration_seconds", 30))
+        if not proj0.get("prompt_pack"):
+            with LOCK:
+                proj0["prompt_pack"] = build_prompt_pack(proj0["topic"], proj0["scenes"])
+                pk["prompt_pack_ready"] = True
+                pk["prompt_pack_count"] = proj0["prompt_pack"]["count"]
+                proj0["packaging"] = pk
+                save_store(STORE)
         return _reply(f"Title: {pk['chosen_title']}। Thumbnail লেখা: {pk['thumbnail']['text']}। "
                       f"Tags: {', '.join(pk['tags'][:8])}। Hashtags: {' '.join(pk['hashtags'])}। "
+                      f"Ready prompt pack তৈরি আছে ({proj0['prompt_pack']['count']} scene-এর prompt, "
+                      f"/api/projects/{proj0['id']}/prompt-pack)। "
                       f"Pinned comment: {pk['pinned_comment']}",
-                      action="packaging", data={"packaging": pk})
+                      action="packaging",
+                      data={"packaging": pk,
+                            "prompt_pack_url": f"/api/projects/{proj0['id']}/prompt-pack",
+                            "thumbnail_url": f"/api/projects/{proj0['id']}/thumbnail.png"})
     if _has(t, "research দেখাও", "গবেষণা দেখাও", "কেন এই বিষয়"):
         if not STORE["projects"]:
             return _reply("আগে একটা ভিডিও বানাও, তারপর research প্রমাণ দেখাবো।", action="research_none")
@@ -1667,9 +2672,12 @@ def assistant_command(raw, confirmed=False):
                       action="rules", data={"rules": RULES})
     # --- status/help/project list ---
     if _has(t, "status", "অবস্থা", "কি চলছে", "কী চলছে"):
-        ready = [p["name"] for p in provider_status(STORE["settings"]["provider_order"]) if p["key_set"]]
-        return _reply(f"AI চালু: {', '.join(ready) if ready else 'key নেই, template draft চলবে'}। "
-                      f"Project {len(STORE['projects'])}টা, queue {len(STORE['queue'])}টা। " + _fmt_triggers(),
+        ready = [p["name"] for p in provider_status(_provider_order()) if p["key_set"]]
+        drive = ds.sync_summary(STORE.get("drive_queue", []))
+        return _reply(f"AI key আছে: {', '.join(ready) if ready else 'কারো key নেই, template draft চলবে'}"
+                      " (key থাকা মানেই চালু প্রমাণ নয়, আসল call-এ যাচাই হয়)। "
+                      f"Project {len(STORE['projects'])}টা, queue {len(STORE['queue'])}টা। "
+                      f"Drive sync: {drive['note']} " + _fmt_triggers(),
                       action="status")
     if _has(t, "project", "প্রজেক্ট") and wants_list:
         if not STORE["projects"]: return _reply("এখনো কোনো project নেই।", action="project_list")
@@ -1690,7 +2698,7 @@ def assistant_command(raw, confirmed=False):
         return _reply("আমি মোশন কারিগরের assistant। তুমি বললেই ভিডিও, trigger, schedule — সব কাজ আমি নিজে করি।", action="identity")
     # command নয় এমন প্রশ্নে AI দিয়ে ছোট, সহজ বাংলায় উত্তর (key থাকলে)
     if _has(t, "কি", "কী", "কেন", "কিভাবে", "কীভাবে", "কখন", "কোথায়", "কোন", "বলো তো", "?") or len(t.split()) >= 4:
-        for pid in STORE["settings"]["provider_order"]:
+        for pid in _provider_order():
             st = next((x for x in provider_status() if x["id"] == pid), None)
             if not st or not st["key_set"]: continue
             try:
@@ -1727,6 +2735,23 @@ def _pcm_to_loud_wav(pcm, rate=24000):
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
         w.writeframes(struct.pack(f"<{len(samples)}h", *samples))
     return buf.getvalue(), round(gain, 2)
+
+def _ffmpeg_exe():
+    """ffmpeg: system-এরটা, না হলে imageio-ffmpeg-এর bundled binary।"""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+def _is_quota_error(e):
+    code = getattr(e, "code", None) or getattr(e, "status", None)
+    text = str(e).lower()
+    return code == 429 or "429" in text or "quota" in text or \
+        "resource_exhausted" in text or "rate limit" in text
 
 def _gemini_tts(text, direction=None):
     # Render env-এ ভুল করে quote/spaceসহ key বসলে পরিষ্কার করে নাও
@@ -1782,26 +2807,37 @@ def _gemini_tts(text, direction=None):
             return wav, "audio/wav", f"gemini-tts model={model} gain={gain}"
         except Exception as e:
             last = e
+            if _is_quota_error(e):
+                # quota শেষ: অন্য model ঘুরিয়ে quota আর পোড়ানো নয়, থামো
+                raise VoiceGateError(
+                    f"Gemini TTS quota শেষ (model={model}): {e} — অন্য model "
+                    "চেষ্টা করে quota পোড়ানো হয়নি, quota reset হলে আবার হবে।")
     raise last
 
 def _google_tts(text, direction=None):
-    # free, key লাগে না; লম্বা লেখা টুকরো করে জোড়া
+    # free, key লাগে না; লম্বা লেখা টুকরো করে সবগুলো জোড়া (নীরব কাটা নয়)
     chunks, cur = [], ""
-    for word in text.split():
+    for word in str(text).split():
+        while len(word) > 180:  # একটানা লম্বা শব্দও ভাগ হবে, বাদ নয়
+            if cur:
+                chunks.append(cur); cur = ""
+            chunks.append(word[:180]); word = word[180:]
         if len(cur) + len(word) + 1 > 180:
             chunks.append(cur); cur = word
         else:
             cur = (cur + " " + word).strip()
     if cur: chunks.append(cur)
+    if not chunks:
+        raise ValueError("google tts: লেখা খালি")
     audio = b""
-    for c in chunks[:6]:
+    for c in chunks:
         url = ("https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=bn&q="
                + urllib.parse.quote(c))
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=20) as r:
             audio += r.read()
     if len(audio) < 500: raise ValueError("google tts empty")
-    return audio, "audio/mpeg", "google-free-tts"
+    return audio, "audio/mpeg", f"google-free-tts chunks={len(chunks)}"
 
 LAST_TTS_ERRORS = []
 class VoiceGateError(RuntimeError):
@@ -1814,29 +2850,56 @@ def fixed_voice_route():
     return route if route in ("gemini", "google-free", "clone") else "gemini"
 
 def voice_route_plan(proj=None):
-    """Video তৈরির আগেই স্পষ্ট: কোন route-এ voice আসবে, ব্যর্থ হলে কী হবে।"""
+    """Video তৈরির আগেই স্পষ্ট: কোন route-এ voice আসবে, ব্যর্থ হলে কী হবে।
+    Clone fixed বাছা থাকলে engine না থাকার আগাম সতর্কতা এখানেই।"""
     route = fixed_voice_route()
     clone = clone_engine_status()
+    warning = ""
+    if route == "clone" and not clone["engine_ready"]:
+        warning = ("⚠ Clone voice বাছা আছে কিন্তু clone engine এখনো যুক্ত নয় — "
+                   "voice তৈরি থামবে, Gemini/Google দিয়ে চুপচাপ বদলে যাবে না। "
+                   + clone["note"])
+    elif route == "gemini" and not os.environ.get("GEMINI_API_KEY", "").strip():
+        warning = "⚠ Gemini voice বাছা আছে কিন্তু GEMINI_API_KEY নেই — voice থামবে।"
+    elif route == "google-free":
+        warning = "Google free voice তুমি নিজে বেছেছো — মান Gemini-র চেয়ে কম হতে পারে।"
     return {"fixed_voice": route,
             "route_label": {"gemini": "Gemini TTS (Google AI Studio)",
                             "google-free": "Google free TTS (তুমি নিজে বেছেছো)",
                             "clone": "তোমার clone voice"}[route],
             "clone_engine_ready": clone["engine_ready"],
+            "warning": warning,
             "mode": ("scene ধরে (clone hook/CTA আগে)" if clone["engine_ready"]
-                     else "পুরো script এক request-এ (quota বাঁচে, ধারাবাহিকতা থাকে)"),
-            "on_failure": "থামবে — robotic Google voice দিয়ে চুপচাপ video হবে না; কারণ জানানো হবে"}
+                     else "পুরো script group ধরে (প্রতি group এক request, quota বাঁচে)"),
+            "on_failure": "থামবে — অন্য voice দিয়ে চুপচাপ video হবে না; কারণ জানানো হবে"}
 
 def synth_speech(text, direction=None, allow_google_fallback=False,
                  max_chars=900):
-    text = re.sub(r"[*#`_>]", "", str(text or "")).strip()[:max_chars]
+    """নির্দিষ্ট voice route-ই মানবে (/api/tts-সহ সব জায়গায়)। লেখা সীমার
+    বেশি হলে নীরবে কাটা নয় — স্পষ্ট error, group ভাগ করে পাঠাতে হবে।"""
+    text = re.sub(r"[*#`_>]", "", str(text or "")).strip()
     if not text: raise ValueError("empty text")
+    if len(text) > max_chars:
+        raise VoiceGateError(
+            f"লেখা {len(text)} অক্ষর, এক request-এর সীমা {max_chars} — "
+            "নীরবে কেটে voice বানানো হয়নি। Script group ভাগ করে পাঠাও।")
     if direction is None:
         spoken, _ = vd.pronounce_text(text)
         text = spoken
+        if len(text) > max_chars:
+            raise VoiceGateError(
+                f"উচ্চারণ-রূপসহ লেখা {len(text)} অক্ষর, সীমা {max_chars} — "
+                "নীরবে কাটা হয়নি।")
     errors = []
     route = fixed_voice_route()
-    if route == "google-free" and allow_google_fallback:
-        fns = (_google_tts,)  # তাহসান নিজে বেছেছে — তবেই
+    if route == "clone":
+        if not clone_engine_status()["engine_ready"]:
+            raise VoiceGateError(
+                "Clone voice বাছা আছে কিন্তু clone engine যুক্ত নয় — "
+                "Gemini/Google দিয়ে চুপচাপ বদলে voice বানানো হবে না।")
+        fns = (_clone_tts,)
+    elif route == "google-free":
+        fns = (_google_tts,)  # তাহসান নিজে বেছেছে — সবসময় এটাই
     elif allow_google_fallback and os.environ.get("MOTION_ALLOW_GOOGLE_FALLBACK") == "1":
         fns = (_gemini_tts, _google_tts)  # শুধু স্পষ্ট অনুমতি/env থাকলে
     else:
@@ -1845,20 +2908,566 @@ def synth_speech(text, direction=None, allow_google_fallback=False,
         if fn is _google_tts and os.environ.get("MOTION_DISABLE_GOOGLE_TTS") == "1":
             errors.append("_google_tts: disabled"); continue
         try:
-            out = fn(text, direction)
+            if fn is _clone_tts:
+                out = fn(text, direction or vd.direct_scene(
+                    {"voice_line": text, "emotion": "বন্ধুসুলভ",
+                     "type": "point"}, "auto"))
+            else:
+                out = fn(text, direction)
             LAST_TTS_ERRORS[:] = errors
             return out
+        except VoiceGateError:
+            raise
         except Exception as e:
-            # HTTP code দেখাও (key কখনো নয়) যাতে 401/404/429 আলাদা বোঝা যায়
             code = getattr(e, "code", "")
-            errors.append(f"{fn.__name__}: {type(e).__name__} {code}".strip())
+            errors.append(f"{fn.__name__}: {e}"[:240] if str(e)
+                          else f"{fn.__name__}: {type(e).__name__} {code}".strip())
     LAST_TTS_ERRORS[:] = errors
     raise VoiceGateError(
-        "নির্দিষ্ট voice (Gemini TTS) পাওয়া যায়নি — robotic Google voice দিয়ে "
+        f"নির্দিষ্ট voice ({route}) পাওয়া যায়নি — অন্য voice দিয়ে "
         "চুপচাপ video বানানো হবে না। কারণ: " + "; ".join(errors) +
         "। quota reset হলে আবার চেষ্টা করো, বা Settings-এ নিজে voice বদলাও।")
 
+
+def make_thumbnail(proj):
+    """Thumbnail spec-এর পাশাপাশি আসল thumbnail image (Pillow, builtin
+    renderer-এর বাংলা font)। Long 1280x720, Short/অন্য 720x1280।
+    Return (png_bytes, meta); file data/thumbnails/-এ save হয়।"""
+    from PIL import Image, ImageDraw
+    import builtin_render as br
+    _prepare_render_style(proj)
+    style = proj.get("custom_style") or STYLE_BY_ID.get(proj.get("style")) or {}
+    colors = _normalize_colors({**style, **(proj.get("colors") or {})})
+    bg = md.parse_color(colors["bg"], (17, 24, 39))
+    bg2 = md.parse_color(colors["bg2"], bg)
+    text_c = md.parse_color(colors["text"], (255, 255, 255))
+    accent = md.parse_color(colors["accent"], (255, 212, 0))
+    if proj.get("size") == "16:9" or (proj.get("duration_seconds") or 0) > 60:
+        W, H = 1280, 720
+    elif proj.get("size") == "1:1":
+        W, H = 1080, 1080
+    else:
+        W, H = 720, 1280
+    img = Image.new("RGB", (W, H), bg)
+    d = ImageDraw.Draw(img, "RGBA")
+    for y in range(H):  # gradient
+        t = y / max(1, H - 1)
+        d.line([(0, y), (W, y)],
+               fill=tuple(round(bg[i] + (bg2[i] - bg[i]) * t) for i in range(3)))
+    # accent আকার: বড় বৃত্ত + নিচের বার (ভিড় নয়, একটা বড় বস্তু)
+    r = int(min(W, H) * 0.34)
+    d.ellipse([W - r, -r // 2, W + r // 2, r], fill=accent + (90,))
+    d.rectangle([0, H - int(H * 0.045), W, H], fill=accent)
+    pk = proj.get("packaging") or {}
+    thumb_text = str((pk.get("thumbnail") or {}).get("text") or
+                     " ".join(str(proj.get("topic", "")).split()[:3]) or "ফ্রি AI")
+    thumb_text, _ = md.sanitize_claims(thumb_text)
+    margin = int(W * 0.07)
+    max_w = W - 2 * margin
+    size = int(min(W, H) * 0.16)
+    while size > 28:
+        font = br._font(size)
+        lines = br._wrap(d, thumb_text, font, max_w)
+        if len(lines) <= 3 and all(br._text_w(d, ln, font) <= max_w
+                                   for ln in lines):
+            break
+        size = int(size * 0.88)
+    font = br._font(size)
+    lines = br._wrap(d, thumb_text, font, max_w)[:3]
+    line_h = int(size * 1.25)
+    y = (H - line_h * len(lines)) // 2
+    for ln in lines:
+        w = br._text_w(d, ln, font)
+        br._draw_text(d, ((W - w) / 2, y), ln, font, text_c,
+                      stroke_width=max(2, size // 18), stroke_fill=(0, 0, 0))
+        y += line_h
+    # topic ছোট করে উপরে (title হুবহু নয়, প্রসঙ্গ)
+    small = br._font(max(24, int(min(W, H) * 0.045)))
+    topic_line = " ".join(str(proj.get("topic", "")).split()[:8])
+    if topic_line and topic_line != thumb_text:
+        w = br._text_w(d, topic_line, small)
+        if w <= max_w:
+            br._draw_text(d, ((W - w) / 2, int(H * 0.06)), topic_line,
+                          small, accent, stroke_width=2, stroke_fill=(0, 0, 0))
+    import io as _io
+    buf = _io.BytesIO()
+    img.save(buf, "PNG")
+    data = buf.getvalue()
+    tdir = BASE / "data" / "thumbnails"; tdir.mkdir(parents=True, exist_ok=True)
+    path = tdir / f"{proj['id']}.png"
+    path.write_bytes(data)
+    meta = {"path": str(path), "bytes": len(data), "size": [W, H],
+            "text": thumb_text, "at": now_str(),
+            "url": f"/api/projects/{proj['id']}/thumbnail.png"}
+    with LOCK:
+        proj["thumbnail"] = meta
+        save_store(STORE)
+    return data, meta
+
+
+PROJECT_STAGES = ("idea", "script", "scene", "draft", "voice", "render",
+                  "review", "final_ok")
+
+def _validate_scenes(raw_scenes):
+    """PUT scene validation: ধরন/seconds/icon/layout/template যাচাই,
+    মিথ্যা দাবি sanitize। অবৈধ হলে ValueError (কারণসহ)।"""
+    if not isinstance(raw_scenes, list) or not (1 <= len(raw_scenes) <= 220):
+        raise ValueError("scenes হতে হবে ১-২২০টা scene-এর list")
+    out = []
+    for i, raw in enumerate(raw_scenes):
+        if not isinstance(raw, dict):
+            raise ValueError(f"scene {i + 1} ঠিক আকারে নেই")
+        sc = dict(raw)
+        sc["id"] = str(sc.get("id") or uuid.uuid4().hex[:8])
+        if sc.get("type") not in ("hook", "point", "step", "warning", "cta"):
+            sc["type"] = "point"
+        for field, limit in (("kicker", 60), ("title", 120), ("sub", 200),
+                             ("voice_line", 600), ("emotion", 30)):
+            sc[field] = str(sc.get(field) or "")[:limit]
+            if field != "emotion":
+                sc[field], _h = md.sanitize_claims(sc[field])
+        if not sc["voice_line"].strip():
+            sc["voice_line"] = sc["title"] or "এই ধাপটা সহজভাবে দেখুন।"
+        if not sc["title"].strip():
+            sc["title"] = " ".join(sc["voice_line"].split()[:8])
+        try:
+            seconds = float(sc.get("seconds", 3.5))
+        except (TypeError, ValueError):
+            raise ValueError(f"scene {i + 1}-এর seconds সংখ্যা নয়")
+        if not (0.5 <= seconds <= 900):
+            raise ValueError(f"scene {i + 1}-এর seconds ০.৫-৯০০-এর মধ্যে হতে হবে")
+        sc["seconds"] = round(seconds, 2)
+        if sc.get("icon") not in ICONS:
+            sc["icon"] = md.detect_icon(sc["voice_line"] + " " + sc["title"])
+        if sc.get("layout") not in LAYOUTS:
+            raise ValueError(f"scene {i + 1}-এর layout ঠিক নয়: "
+                             f"{sc.get('layout')!r} (চলবে: {', '.join(LAYOUTS)})")
+        if sc.get("template") is not None and sc.get("template") not in TEMPLATES:
+            raise ValueError(f"scene {i + 1}-এর template ঠিক নয়: "
+                             f"{sc.get('template')!r}")
+        out.append(sc)
+    return out
+
+def _resync_timing(scenes):
+    """Edit-এর পর start/end/subtitle নতুন করে; icon gate শেষ দেয়াল।
+    Editor-এর layout/template বাছাই অকারণে বদলানো হয় না।"""
+    t = 0.0
+    for sc in scenes:
+        sc["start"] = round(t, 3)
+        t += float(sc["seconds"])
+        sc["end"] = round(t, 3)
+        sc["subtitle"] = sc["voice_line"]
+    md.apply_icon_gate(scenes)
+    return scenes
+
+def _validate_packaging(raw, old_packaging=None):
+    """PUT packaging whitelist + validation: বাছা title save থাকবে,
+    কিন্তু যেকোনো লেখা/আকার নয়। Return পরিষ্কার dict (partial চলবে);
+    prompt_pack_ready/count server-এর হিসাব, client বসাতে পারবে না।"""
+    if not isinstance(raw, dict):
+        raise ValueError("packaging object হতে হবে")
+    old = old_packaging if isinstance(old_packaging, dict) else {}
+    out = {}
+    def clean_text(v, limit, field):
+        if not isinstance(v, str):
+            raise ValueError(f"packaging.{field} লেখা হতে হবে")
+        text, _hits = md.sanitize_claims(v.strip()[:limit])
+        return text
+    if "titles" in raw:
+        titles = raw["titles"]
+        if not isinstance(titles, list) or not (1 <= len(titles) <= 10):
+            raise ValueError("packaging.titles ১-১০টা title-এর list হতে হবে")
+        out["titles"] = [clean_text(t, 120, "titles") for t in titles]
+        if any(not t for t in out["titles"]):
+            raise ValueError("packaging.titles-এ খালি title চলবে না")
+    if "chosen_title" in raw:
+        chosen = clean_text(raw["chosen_title"], 120, "chosen_title")
+        if not chosen:
+            raise ValueError("packaging.chosen_title খালি হতে পারে না")
+        allowed = out.get("titles") or old.get("titles") or []
+        if allowed and chosen not in allowed:
+            raise ValueError("বাছা title titles তালিকায় নেই — তালিকা থেকে বাছো")
+        out["chosen_title"] = chosen
+    if "description" in raw:
+        out["description"] = clean_text(raw["description"], 5000, "description")
+    if "pinned_comment" in raw:
+        out["pinned_comment"] = clean_text(raw["pinned_comment"], 500,
+                                           "pinned_comment")
+    for field, max_items, limit in (("tags", 30, 60), ("hashtags", 10, 40)):
+        if field in raw:
+            vals = raw[field]
+            if not isinstance(vals, list) or len(vals) > max_items:
+                raise ValueError(f"packaging.{field} সর্বোচ্চ {max_items}টার list")
+            out[field] = [clean_text(v, limit, field) for v in vals
+                          if isinstance(v, str) and v.strip()]
+    if "thumbnail" in raw:
+        th = raw["thumbnail"]
+        if not isinstance(th, dict):
+            raise ValueError("packaging.thumbnail object হতে হবে")
+        thumb = dict(old.get("thumbnail") or {})
+        if "text" in th:
+            thumb["text"] = clean_text(th["text"], 60, "thumbnail.text")
+        if "spec" in th:
+            thumb["spec"] = clean_text(th["spec"], 300, "thumbnail.spec")
+        if "size" in th:
+            thumb["size"] = clean_text(th["size"], 60, "thumbnail.size")
+        out["thumbnail"] = thumb
+    if "chapters" in raw:
+        chapters = raw["chapters"]
+        if not isinstance(chapters, list) or len(chapters) > 30:
+            raise ValueError("packaging.chapters সর্বোচ্চ ৩০টার list")
+        clean_chapters = []
+        for ch in chapters:
+            if not isinstance(ch, dict):
+                raise ValueError("packaging.chapters-এর প্রতিটা object হতে হবে")
+            try:
+                at = float(ch.get("at_seconds", 0))
+            except (TypeError, ValueError):
+                raise ValueError("chapter at_seconds সংখ্যা হতে হবে")
+            if at < 0:
+                raise ValueError("chapter at_seconds ঋণাত্মক হতে পারে না")
+            clean_chapters.append({
+                "at_seconds": int(at),
+                "title": clean_text(ch.get("title", ""), 120, "chapters.title")})
+        out["chapters"] = clean_chapters
+    if "cta" in raw:
+        if not isinstance(raw["cta"], dict):
+            raise ValueError("packaging.cta object হতে হবে")
+        out["cta"] = {k: clean_text(raw["cta"][k], 40, f"cta.{k}")
+                      for k in ("youtube", "facebook") if k in raw["cta"]}
+    if "keyword_plan" in raw:
+        kp = raw["keyword_plan"]
+        if not isinstance(kp, dict) or len(json.dumps(kp, ensure_ascii=False)) > 4000:
+            raise ValueError("packaging.keyword_plan ঠিক আকারে নেই/খুব বড়")
+        out["keyword_plan"] = kp
+    return out
+
+def update_project(proj, body):
+    """Script editor PUT: validation + stale invalidation।
+    - script overwrite নয়: scene voice_line বদলালেই script scene থেকে
+      আবার বানানো হয়; না বদলালে পাঠানো/আগের script-ই থাকে।
+    - stage সরাসরি final_ok নয় (rendered+quality-pass ছাড়া)।
+    - content বদলালে stale render/audio বাদ, packaging/prompt pack/
+      quality নতুন করে, truth record stale বলে চিহ্নিত।"""
+    if not isinstance(body, dict):
+        raise ValueError("project update JSON object হতে হবে")
+    old = copy.deepcopy(proj)
+    warnings = []
+    pkg_in = None
+    if "packaging" in body:
+        pkg_in = _validate_packaging(body["packaging"], old.get("packaging"))
+    # --- সরল field validation ---
+    if "topic" in body:
+        topic = str(body["topic"]).strip()
+        if not topic:
+            raise ValueError("বিষয় খালি হতে পারে না")
+        proj["topic"] = topic[:200]
+    if "kind" in body:
+        if body["kind"] not in ("motion", "cartoon"):
+            raise ValueError("kind হতে হবে motion/cartoon")
+        proj["kind"] = body["kind"]
+    if "video_type" in body:
+        if body["video_type"] not in VIDEO_TYPES:
+            raise ValueError(f"video_type ঠিক নয়: {body['video_type']!r}")
+        proj["video_type"] = body["video_type"]
+    if "size" in body:
+        if body["size"] not in SIZES:
+            raise ValueError(f"size ঠিক নয়: {body['size']!r}")
+        proj["size"] = body["size"]
+    if "emotion" in body:
+        if body["emotion"] not in EMOTIONS:
+            raise ValueError(f"emotion ঠিক নয়: {body['emotion']!r}")
+        proj["emotion"] = body["emotion"]
+    if "voice" in body:
+        if body["voice"] not in VOICES:
+            raise ValueError("voice তালিকায় নেই")
+        proj["voice"] = body["voice"]
+    if "voice_style" in body:
+        if body["voice_style"] not in vd.VOICE_STYLES:
+            raise ValueError("voice_style ঠিক নয়")
+        proj["voice_style"] = body["voice_style"]
+    if "music" in body:
+        if body["music"] not in MUSICS:
+            raise ValueError("music তালিকায় নেই")
+        proj["music"] = body["music"]
+    if "music_volume" in body:
+        try:
+            vol = float(body["music_volume"])
+        except (TypeError, ValueError):
+            raise ValueError("music_volume সংখ্যা হতে হবে")
+        if not (0 <= vol <= 100):
+            raise ValueError("music_volume ০-১০০-এর মধ্যে হতে হবে")
+        proj["music_volume"] = vol
+    if "logo" in body:
+        if not isinstance(body["logo"], dict):
+            raise ValueError("logo object হতে হবে")
+        logo = dict(proj.get("logo") or {})
+        if "text" in body["logo"]:
+            logo["text"] = str(body["logo"]["text"] or "")[:100]
+        if "corner" in body["logo"]:
+            if body["logo"]["corner"] not in ("top-right", "top-left",
+                                              "bottom-right", "bottom-left"):
+                raise ValueError("logo corner হতে হবে top-right/top-left/"
+                                 "bottom-right/bottom-left")
+            logo["corner"] = body["logo"]["corner"]
+        if "image" in body["logo"]:
+            image = str(body["logo"]["image"] or "")
+            if image:
+                m_img = re.match(
+                    r"^data:image/(png|jpeg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$",
+                    image)
+                if not m_img:
+                    raise ValueError("logo image হতে হবে data:image/...;base64 "
+                                     "(png/jpeg/webp/gif) অথবা খালি")
+                if len(image) > 2_800_000:
+                    raise ValueError("logo ছবি খুব বড় (প্রায় ২MB-এর বেশি) — "
+                                     "ছোট ছবি দাও")
+            logo["image"] = image
+        if "size" in body["logo"]:
+            try:
+                logo["size"] = max(16, min(256, int(body["logo"]["size"])))
+            except (TypeError, ValueError):
+                raise ValueError("logo size সংখ্যা হতে হবে")
+        proj["logo"] = logo
+    if "cartoon" in body:
+        if body["cartoon"] is not None and not isinstance(body["cartoon"], dict):
+            raise ValueError("cartoon object হতে হবে")
+        proj["cartoon"] = body["cartoon"]
+    # --- style/colors ---
+    if "style" in body and str(body["style"]) != str(old.get("style")):
+        st, reason, custom = resolve_style(
+            body["style"], proj["topic"], proj["kind"], proj["video_type"],
+            proj["emotion"])
+        if "অজানা style" in reason:
+            raise ValueError(reason)
+        proj["style"] = st["id"]
+        proj["style_reason"] = reason
+        if custom:
+            proj["custom_style"] = custom
+        else:
+            proj.pop("custom_style", None)
+        if "colors" not in body:
+            proj["colors"] = _normalize_colors(st)
+    if "colors" in body:
+        if not isinstance(body["colors"], dict):
+            raise ValueError("colors object হতে হবে")
+        proj["colors"] = _normalize_colors(
+            {**(proj.get("colors") or {}), **body["colors"]})
+    # --- scenes/script ---
+    scenes_changed = False
+    voice_changed = False
+    if "scenes" in body:
+        new_scenes = _validate_scenes(body["scenes"])
+        old_lines = [str(x.get("voice_line", "")) for x in old.get("scenes", [])]
+        new_lines = [x["voice_line"] for x in new_scenes]
+        voice_changed = old_lines != new_lines
+        # editor পাঠানো scene-এ sync field থাকতে পারে; timing নতুন করে
+        proj["scenes"] = _resync_timing(repair_scenes(new_scenes))
+        scenes_changed = proj["scenes"] != old.get("scenes")
+    if voice_changed:
+        # scene বদলেছে: script voice_line থেকে আবার (পাঠানো পুরনো script নয়)
+        proj["script"] = " ".join(x["voice_line"] for x in proj["scenes"])
+    elif "script" in body:
+        script = str(body["script"] or "").strip()
+        if not script:
+            raise ValueError("script খালি হতে পারে না")
+        script, hits = md.sanitize_claims(script[:20000])
+        if hits:
+            warnings.append("script-এর মিথ্যা/অপ্রমাণিত দাবি সৎ লেখায় বদলানো হয়েছে")
+        proj["script"] = script
+    # --- stage gate ---
+    if "stage" in body:
+        stage = str(body["stage"])
+        if stage not in PROJECT_STAGES:
+            raise ValueError(f"stage ঠিক নয়: {stage!r}")
+        if stage == "final_ok":
+            ready, reasons = project_approve_ready(proj)
+            if not ready:
+                raise ValueError("সরাসরি final_ok করা যাবে না — "
+                                 + "; ".join(reasons))
+        proj["stage"] = stage
+    # --- stale invalidation ---
+    content_keys = ("topic", "kind", "video_type", "size", "style", "emotion",
+                    "script", "scenes", "colors", "voice", "voice_style",
+                    "music", "music_volume", "logo", "cartoon", "custom_style")
+    changed = [k for k in content_keys if proj.get(k) != old.get(k)]
+    if changed:
+        proj.pop("render", None)
+        proj.pop("audio", None)
+        proj.pop("thumbnail", None)
+        proj["render_stale"] = True
+        if proj.get("stage") == "final_ok":
+            proj["stage"] = "scene"
+            warnings.append("content বদলেছে বলে final_ok বাতিল — আবার "
+                            "render+quality pass করে approve করতে হবে")
+        proj["packaging"] = ins.packaging_for(
+            proj["topic"], proj["scenes"],
+            proj.get("duration_seconds", 30), proj["video_type"])
+        proj["prompt_pack"] = build_prompt_pack(proj["topic"], proj["scenes"])
+        proj["packaging"]["prompt_pack_ready"] = True
+        proj["packaging"]["prompt_pack_count"] = proj["prompt_pack"]["count"]
+        if scenes_changed or "script" in changed:
+            proj["truth_stale"] = True
+            warnings.append("script/scene বদলেছে — আগের truth যাচাই stale; "
+                            "মিথ্যা দাবি sanitize হয়েছে, পুরো truth gate "
+                            "আবার চালাতে AI retry/regenerate করো")
+    if pkg_in is not None:
+        # content বদলে packaging নতুন হয়েছে; client পুরনো packaging-এর
+        # হুবহু copy পাঠালে (editor সবসময় পুরো project পাঠায়) সেটা দিয়ে
+        # নতুন packaging মুছো না। সত্যিকারের packaging edit হলে merge।
+        try:
+            unchanged_copy = bool(changed) and pkg_in == _validate_packaging(
+                old.get("packaging") or {}, old.get("packaging"))
+        except ValueError:
+            unchanged_copy = False
+        if not unchanged_copy:
+            merged = {**(proj.get("packaging") or {}), **pkg_in}
+            # prompt pack-এর হিসাব server-এরই থাকবে
+            for k in ("prompt_pack_ready", "prompt_pack_count"):
+                if (proj.get("packaging") or {}).get(k) is not None:
+                    merged[k] = proj["packaging"][k]
+            proj["packaging"] = merged
+    vd.direct_project(proj)
+    # edit-এর পর আসল voice আর নেই (audio stale) — voice unknown,
+    # direction শুধু audio_score হিসেবে
+    proj["quality"] = quality_gate(
+        proj["scenes"], proj.get("research"), proj.get("packaging"),
+        audio_score=proj["voice_direction"]["score"])
+    proj["total_seconds"] = round(sum(float(x["seconds"])
+                                      for x in proj["scenes"]), 1)
+    proj["render_estimate"] = render_estimate(
+        int(proj["total_seconds"]) or proj.get("duration_seconds", 30),
+        proj["size"])
+    proj["updated"] = now_str()
+    if warnings:
+        proj["validation_warnings"] = warnings
+    else:
+        proj.pop("validation_warnings", None)
+    return proj
+
+def update_trigger(tr, body):
+    """PUT /api/triggers/:id — enabled toggle + edit, POST-এর একই
+    validation। অজানা field উপেক্ষা; খালি body হলে সৎ error।"""
+    if not isinstance(body, dict) or not body:
+        raise ValueError("trigger update-এ অন্তত একটা field লাগবে "
+                         "(যেমন {\"enabled\": false})")
+    known = {"time", "topic", "kind", "video_type", "size", "style",
+             "emotion", "count", "seconds", "enabled",
+             "evidence_links", "sources"}
+    if not (set(body) & known):
+        raise ValueError("trigger-এর কোনো চেনা field নেই: "
+                         + ", ".join(sorted(known)))
+    if "enabled" in body:
+        if not isinstance(body["enabled"], bool):
+            raise ValueError("enabled true/false হতে হবে")
+        tr["enabled"] = body["enabled"]
+    if "time" in body:
+        t = str(body["time"]).strip()
+        if not qe.parse_hhmm(t):
+            raise ValueError("সময় ঠিক করে দিন (যেমন 09:00, ঘণ্টা ০০-২৩, "
+                             "মিনিট ০০-৫৯)")
+        tr["time"] = t
+    if "topic" in body:
+        tr["topic"] = str(body["topic"] or "")[:200]
+    if "kind" in body:
+        if body["kind"] not in ("motion", "cartoon"):
+            raise ValueError("kind হতে হবে motion/cartoon")
+        tr["kind"] = body["kind"]
+    if "video_type" in body:
+        if body["video_type"] not in VIDEO_TYPES:
+            raise ValueError(f"video_type ঠিক নয়: {body['video_type']!r}")
+        tr["video_type"] = body["video_type"]
+    if "size" in body:
+        if body["size"] not in SIZES:
+            raise ValueError(f"size ঠিক নয়: {body['size']!r}")
+        tr["size"] = body["size"]
+    if "emotion" in body:
+        if body["emotion"] not in EMOTIONS:
+            raise ValueError(f"emotion ঠিক নয়: {body['emotion']!r}")
+        tr["emotion"] = body["emotion"]
+    if "style" in body:
+        style = str(body["style"] or "auto")
+        if style not in ("auto", "favorite", "favorites") and \
+                style not in STYLE_BY_ID and not _custom_style_by_id(style):
+            raise ValueError(f"style পাওয়া যায়নি: {style!r}")
+        tr["style"] = style
+    if "count" in body:
+        try:
+            count = int(body["count"])
+        except (TypeError, ValueError):
+            raise ValueError("count সংখ্যা হতে হবে")
+        if not (1 <= count <= 10):
+            raise ValueError("count ১-১০-এর মধ্যে হতে হবে")
+        tr["count"] = count
+    if "seconds" in body:
+        try:
+            seconds = int(body["seconds"])
+        except (TypeError, ValueError):
+            raise ValueError("seconds সংখ্যা হতে হবে")
+        if seconds not in DURATION_OPTIONS:
+            raise ValueError("seconds হতে হবে "
+                             + "/".join(str(x) for x in DURATION_OPTIONS))
+        tr["seconds"] = seconds
+    links = body.get("evidence_links", body.get("sources"))
+    if links is not None:
+        if not isinstance(links, list) or \
+                any(not isinstance(x, str) for x in links):
+            raise ValueError("evidence_links link-এর list হতে হবে")
+        tr["evidence_links"] = [x[:500] for x in links[:20]]
+    return tr
+
+def _storage_status():
+    try:
+        st = storage.backend().status(voice_dir=VOICE_DIR)
+    except Exception as e:
+        st = {"backend": "unknown", "warning": f"storage status পড়া যায়নি: {e}"}
+    warnings = [st.get("warning") or ""]
+    if STORE_LOAD_ERROR:
+        warnings.append(f"Store load ব্যর্থ ছিল: {STORE_LOAD_ERROR} — "
+                        "আসল data বাঁচাতে save আটকানো থাকতে পারে।")
+    if STORE_SAVE_ERROR:
+        warnings.append(f"শেষ save আটকানো হয়েছে: {STORE_SAVE_ERROR} — "
+                        "বদলগুলো স্থায়ীভাবে save হয়নি, data overwrite-ও হয়নি।")
+    warning = " ".join(w for w in warnings if w).strip()
+    if warning:
+        st = {**st, "warning": warning}
+    if STORE_LOAD_ERROR:
+        st["load_error"] = STORE_LOAD_ERROR
+    if STORE_SAVE_ERROR:
+        st["save_error"] = STORE_SAVE_ERROR
+        st["save_blocked"] = True
+    return st
+
+def _honest_status_fields():
+    """Status/bootstrap-এর সৎ অংশ: storage warning, unauthenticated
+    সতর্কতা, আসল render resolution, Drive/publish/clone অবস্থা।"""
+    storage_st = _storage_status()
+    plan = voice_route_plan()
+    return {
+        "storage": storage_st,
+        "storage_warning": storage_st.get("warning") or storage_st.get("note") or "",
+        "auth": {"authenticated": False, "login_implemented": False,
+                 "warning": AUTH_WARNING},
+        "render_sizes": RENDER_SIZES,
+        "render_resolution_note": "builtin render আসলে 540x960 (9:16) — 1080p নয়; "
+                                  "1080x1920 শুধু Remotion export canvas",
+        "export_sizes": SIZES,
+        "drive_sync": ds.sync_summary(STORE.get("drive_queue", [])),
+        "publish": {"connected": publish_connected(),
+                    "publisher_implemented": PUBLISHER_IMPLEMENTED,
+                    "note": ("আসল publisher এখনো যুক্ত নয় — token থাকলেও "
+                             "waiting_publisher, publish হয়নি।")},
+        "voice_warning": plan.get("warning", ""),
+    }
+
 # ---------- HTTP ----------
+MAX_BODY_BYTES = int(os.environ.get("MOTION_MAX_BODY_BYTES", 45_000_000))
+
+class BodyError(ValueError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -1874,41 +3483,121 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _body(self):
-        n = int(self.headers.get("Content-Length", 0))
+        raw_len = self.headers.get("Content-Length")
         try:
-            return json.loads(self.rfile.read(n) or b"{}")
-        except Exception:
+            n = int(raw_len) if raw_len is not None else 0
+        except ValueError:
+            raise BodyError(400, "Content-Length ঠিক নয়")
+        if n < 0:
+            raise BodyError(400, "Content-Length ঠিক নয়")
+        if n > MAX_BODY_BYTES:
+            raise BodyError(413, f"body খুব বড় ({n} byte, সীমা "
+                                 f"{MAX_BODY_BYTES} byte)")
+        raw = self.rfile.read(n) if n else b""
+        if not raw:
             return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception:
+            raise BodyError(400, "ভুল JSON — ঠিক JSON পাঠাও")
+        if not isinstance(data, dict):
+            raise BodyError(400, "JSON object পাঠাতে হবে")
+        return data
+
+    def _dispatch(self, handler):
+        """Global exception handler: connection drop নয়, JSON error।"""
+        try:
+            handler()
+        except BodyError as e:
+            self._safe_send(e.code, {"error": str(e)})
+        except ValueError as e:
+            self._safe_send(400, {"error": str(e)})
+        except (storage.StorageLoadError, storage.StorageConflictError) as e:
+            self._safe_send(503, {
+                "error": "storage-এ save আটকানো হয়েছে — data overwrite "
+                         "হয়নি, বদলটা স্থায়ীভাবে save হয়নি",
+                "storage_warning": f"{type(e).__name__}: {e}"[:300]})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            print(f"[server error] {type(e).__name__}: {e}", file=sys.stderr)
+            self._safe_send(500, {"error": "server-এ সমস্যা হয়েছে",
+                                  "detail": f"{type(e).__name__}: {e}"[:300]})
+
+    def _safe_send(self, code, body):
+        try:
+            self._send(code, body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_GET(self):
+        self._dispatch(self._do_get)
+    def do_POST(self):
+        self._dispatch(self._do_post)
+    def do_PUT(self):
+        self._dispatch(self._do_put)
+    def do_DELETE(self):
+        self._dispatch(self._do_delete)
+
+    def _do_get(self):
         path = self.path.split("?")[0]
         if path in ("/", "/index.html"):
             return self._send(200, (BASE / "static" / "index.html").read_bytes(), "text/html; charset=utf-8")
+        if path == "/sw.js":
+            # মূল "/" scope-এর service worker: static/sw.js-ই, সঠিক headerসহ
+            return self._send(200, (BASE / "static" / "sw.js").read_bytes(),
+                              "text/javascript; charset=utf-8",
+                              extra={"Service-Worker-Allowed": "/",
+                                     "Cache-Control": "no-cache"})
+        if path == "/manifest.json":
+            return self._send(200, (BASE / "static" / "manifest.json").read_bytes(),
+                              "application/manifest+json; charset=utf-8",
+                              extra={"Cache-Control": "no-cache"})
         if path.startswith("/static/"):
             f = BASE / "static" / Path(path).name
             if f.exists():
                 ct = {".js": "text/javascript", ".css": "text/css", ".json": "application/json",
                       ".svg": "image/svg+xml", ".png": "image/png"}.get(f.suffix, "application/octet-stream")
-                return self._send(200, f.read_bytes(), ct + "; charset=utf-8")
+                extra = ({"Service-Worker-Allowed": "/",
+                          "Cache-Control": "no-cache"}
+                         if f.name == "sw.js" else None)
+                return self._send(200, f.read_bytes(), ct + "; charset=utf-8",
+                                  extra=extra)
             return self._send(404, {"error": "পাওয়া যায়নি"})
-        if path == "/manifest.json":
-            return self._send(200, {"name": APP_NAME, "short_name": APP_NAME, "start_url": "/",
-                                    "display": "standalone", "background_color": "#0b1220",
-                                    "theme_color": "#0b1220", "icons": [
-                    {"src": "/static/icon-192.png", "sizes": "192x192", "type": "image/png"},
-                    {"src": "/static/icon-512.png", "sizes": "512x512", "type": "image/png"}]})
         if path == "/api/status":
             return self._send(200, {"app": APP_NAME, "time_dhaka": now_str(),
-                "providers": provider_status(STORE["settings"]["provider_order"]),
+                "providers": provider_status(_provider_order()),
                 "styles": len(STYLES), "projects": len(STORE["projects"]),
                 "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"]),
-                "queue_summary": queue_summary(), "assistant": True, "assistant_defaults": _defaults(), "rules": RULES, "duration_options": DURATION_OPTIONS, "voice": {"recognition": "bn-BD", "spoken_reply_default": True, "tts": "নির্দিষ্ট voice gate: clone/Gemini; quota শেষে থামে, robotic নয়", "voice_plan": voice_route_plan(), "loud_normalized": True, "clone": clone_engine_status(), "voice_styles": list(vd.VOICE_STYLES)}, "storage": storage.backend().status(), "instructions": {"stages": len(ins.STAGE_ORDER), "custom": len(_instr_store()["custom_instructions"]), "edited": list(_instr_store()["instruction_overrides"])}})
+                "queue_summary": queue_summary(), "assistant": True,
+                "assistant_defaults": _defaults(), "rules": RULES,
+                "duration_options": DURATION_OPTIONS,
+                "voice": {"recognition": "bn-BD", "spoken_reply_default": True,
+                          "tts": "নির্দিষ্ট voice gate: Settings-এর route-ই; quota শেষে থামে, অন্য voice নয়",
+                          "voice_plan": voice_route_plan(),
+                          "loud_normalized": True, "clone": clone_engine_status(),
+                          "voice_styles": list(vd.VOICE_STYLES)},
+                "instructions": {"stages": len(ins.STAGE_ORDER),
+                                 "custom": len(_instr_store()["custom_instructions"]),
+                                 "edited": list(_instr_store()["instruction_overrides"])},
+                **_honest_status_fields()})
+        if path == "/api/wake":
+            from urllib.parse import parse_qs, urlparse
+            q = parse_qs(urlparse(self.path).query)
+            token = (q.get("token") or [self.headers.get("X-Wake-Token")])[0]
+            code, status = handle_wake_request(token)
+            return self._send(code, status)
         if path == "/api/topics":
             return self._send(200, {"topics": fetch_trending(),
-                "note": "Google Trends BD + Google News BD থেকে auto; আগের বিষয় repeat হবে না"})
+                "note": "Google Trends BD + Google News BD থেকে auto; প্রতি বিষয়ে "
+                        "evidence link + topic_gate সিদ্ধান্ত আছে, reject বিষয় "
+                        "auto বাছা হয় না, আগের বিষয় repeat হবে না"})
         if path == "/api/publish-queue":
             return self._send(200, {"publish_queue": STORE.get("publish_queue", []),
                                     "connected": publish_connected(),
+                                    "publisher_implemented": PUBLISHER_IMPLEMENTED,
+                                    "note": "আসল publisher এখনো যুক্ত নয় — token "
+                                            "থাকলেও waiting_publisher, publish হয়নি।",
                                     "queue_summary": queue_summary()})
         if path == "/api/rules":
             return self._send(200, {"rules": RULES, "stages": ins.summary()})
@@ -1928,7 +3617,7 @@ class H(BaseHTTPRequestHandler):
                 "voices": VOICES, "musics": MUSICS, "emotions": EMOTIONS,
                 "video_types": VIDEO_TYPES, "layouts": LAYOUTS, "icons": ICONS,
                 "templates": md.template_summaries(), "duration_options": DURATION_OPTIONS,
-                "providers": provider_status(STORE["settings"]["provider_order"]),
+                "providers": provider_status(_provider_order()),
                 "voice_profiles": VOICE_PROFILES, "music_tracks": MUSIC_TRACKS,
                 "clone_slots": clone_status(), "clone": clone_engine_status(),
                 "voice_styles": [{"id": k, **v} for k, v in vd.VOICE_STYLES.items()],
@@ -1938,9 +3627,12 @@ class H(BaseHTTPRequestHandler):
                 "favorites": STORE.get("favorites", []),
                 "projects": STORE["projects"], "triggers": STORE["triggers"], "rules": RULES,
                 "queue": STORE["queue"], "publish_queue": STORE.get("publish_queue", []),
+                "drive_queue": STORE.get("drive_queue", []),
+                "queue_summary": queue_summary(),
                 "instructions": effective_stages(),
                 "custom_instructions": _instr_store()["custom_instructions"],
-                "publish_connected": publish_connected(), "settings": STORE["settings"]})
+                "publish_connected": publish_connected(), "settings": STORE["settings"],
+                **_honest_status_fields()})
         m = re.match(r"^/api/characters/([\w-]+)\.svg$", path)
         if m:
             from urllib.parse import parse_qs, urlparse
@@ -1950,6 +3642,45 @@ class H(BaseHTTPRequestHandler):
                                 blink=q.get("blink", ["0"])[0] == "1",
                                 cloth=q.get("cloth", [None])[0])
             return self._send(200, svg.encode(), "image/svg+xml; charset=utf-8")
+        m = re.match(r"^/api/projects/([\w-]+)/audio$", path)
+        if m:
+            p = next((x for x in STORE["projects"] if x["id"] == m.group(1)), None)
+            if not p:
+                return self._send(404, {"error": "project নেই"})
+            if not p.get("audio"):
+                return self._send(404, {"error": "audio এখনো তৈরি হয়নি"})
+            adir = BASE / "data" / "audio"
+            f = next((x for x in (adir / f"{p['id']}-mixed.wav",
+                                  adir / f"{p['id']}-voice.wav")
+                      if x.exists() and x.stat().st_size > 0), None)
+            if not f:
+                return self._send(404, {"error": "audio record আছে কিন্তু "
+                                        "file নেই — আবার audio বানাও"})
+            return self._send(200, f.read_bytes(), "audio/wav", extra={
+                "Content-Disposition":
+                    f'inline; filename="motion-{p["id"]}-audio.wav"'})
+        m = re.match(r"^/api/projects/([\w-]+)/thumbnail(?:\.png)?$", path)
+        if m:
+            p = next((x for x in STORE["projects"] if x["id"] == m.group(1)), None)
+            if not p:
+                return self._send(404, {"error": "project নেই"})
+            thumb = p.get("thumbnail") or {}
+            f = Path(thumb["path"]) if thumb.get("path") else None
+            if f and f.exists():
+                return self._send(200, f.read_bytes(), "image/png")
+            data, _meta = make_thumbnail(p)
+            return self._send(200, data, "image/png")
+        m = re.match(r"^/api/projects/([\w-]+)/prompt-pack$", path)
+        if m:
+            p = next((x for x in STORE["projects"] if x["id"] == m.group(1)), None)
+            if not p:
+                return self._send(404, {"error": "project নেই"})
+            if not p.get("prompt_pack"):
+                with LOCK:
+                    p["prompt_pack"] = build_prompt_pack(p["topic"], p["scenes"])
+                    save_store(STORE)
+            return self._send(200, p["prompt_pack"], extra={
+                "Content-Disposition": f'attachment; filename="prompt-pack-{p["id"]}.json"'})
         m = re.match(r"^/api/projects/([\w-]+)/mp4$", path)
         if m:
             p = next((x for x in STORE["projects"] if x["id"] == m.group(1)), None)
@@ -1970,7 +3701,7 @@ class H(BaseHTTPRequestHandler):
                 "Content-Disposition": f'attachment; filename="motion-{p["id"]}.json"'})
         return self._send(404, {"error": "পাওয়া যায়নি"})
 
-    def do_POST(self):
+    def _do_post(self):
         path = self.path.split("?")[0]
         b = self._body()
         if path == "/api/instructions/custom":
@@ -1987,7 +3718,7 @@ class H(BaseHTTPRequestHandler):
             except ValueError as e:
                 return self._send(400, {"error": str(e)})
             return self._send(200, {"stage": st})
-        m = re.match(r"^/api/(queue|publish_queue)/([\w-]+)/retry$", path)
+        m = re.match(r"^/api/(queue|publish_queue|drive_queue)/([\w-]+)/retry$", path)
         if m:  # DLQ/retry item হাতে আবার queue-তে
             item = requeue_item(m.group(1), m.group(2))
             if not item:
@@ -1997,55 +3728,99 @@ class H(BaseHTTPRequestHandler):
             topic = str(b.get("topic", "")).strip()
             if not topic:
                 return self._send(400, {"error": "বিষয় লিখুন"})
-            p = create_project(topic, b.get("kind", "motion"), b.get("video_type", "tutorial"),
-                               b.get("size", "9:16"), b.get("style", "neon-circuit"),
-                               b.get("emotion", "উৎসাহী"), int(b.get("seconds", 30)),
-                               voice_style=str(b.get("voice_style", "auto")))
+            kind = b.get("kind", "motion")
+            vtype = b.get("video_type", "tutorial")
+            size = b.get("size", "9:16")
+            emotion = b.get("emotion", "উৎসাহী")
+            style = str(b.get("style", "auto") or "auto")
+            if kind not in ("motion", "cartoon"):
+                return self._send(400, {"error": "kind হতে হবে motion/cartoon"})
+            if vtype not in VIDEO_TYPES:
+                return self._send(400, {"error": f"video_type ঠিক নয়: {vtype!r}"})
+            if size not in SIZES:
+                return self._send(400, {"error": f"size ঠিক নয়: {size!r}"})
+            if emotion not in EMOTIONS:
+                return self._send(400, {"error": f"emotion ঠিক নয়: {emotion!r}"})
+            if style not in ("auto", "favorite", "favorites") and \
+                    style not in STYLE_BY_ID and not _custom_style_by_id(style):
+                return self._send(400, {"error": f"style পাওয়া যায়নি: {style!r} "
+                                        "(auto/favorite/custom/৭২ style-এর id দাও)"})
+            try:
+                seconds = int(b.get("seconds", 30))
+            except (TypeError, ValueError):
+                return self._send(400, {"error": "seconds সংখ্যা হতে হবে"})
+            voice_style = str(b.get("voice_style", "auto"))
+            if voice_style not in vd.VOICE_STYLES:
+                return self._send(400, {"error": "voice_style ঠিক নয়"})
+            sources = b.get("sources") or b.get("evidence_links") or \
+                ([b["url"]] if b.get("url") else None)
+            p = create_project(topic, kind, vtype, size, style, emotion, seconds,
+                               voice_style=voice_style, sources=sources)
             return self._send(201, p)
+        m = re.match(r"^/api/projects/([\w-]+)/thumbnail$", path)
+        if m:
+            p = next((x for x in STORE["projects"] if x["id"] == m.group(1)), None)
+            if not p:
+                return self._send(404, {"error": "project নেই"})
+            _data, meta = make_thumbnail(p)
+            return self._send(201, {"thumbnail": meta,
+                                    "spec": (p.get("packaging") or {}).get("thumbnail")})
         m = re.match(r"^/api/projects/([\w-]+)/(duplicate|queue-render|ai-retry)$", path)
         if m:
             p = next((x for x in STORE["projects"] if x["id"] == m.group(1)), None)
             if not p:
                 return self._send(404, {"error": "project নেই"})
             if m.group(2) == "duplicate":
-                import copy
-                q = copy.deepcopy(p); q["id"] = uuid.uuid4().hex[:10]
-                q["topic"] += " (কপি)"; q["created"] = q["updated"] = now_str()
-                with LOCK:
-                    STORE["projects"].insert(0, q); save_store(STORE)
-                return self._send(201, q)
+                return self._send(201, duplicate_project(p))
             if m.group(2) == "queue-render":
-                job = {"id": uuid.uuid4().hex[:8], "kind": "render", "project_id": p["id"],
-                       "topic": p["topic"], "status": "render queue-তে আছে",
-                       "created": now_str(), **qe.new_item_fields()}
-                with LOCK:
-                    STORE["queue"].insert(0, job); save_store(STORE)
-                if b.get("run"):
-                    threading.Thread(target=run_render_job, args=(job["id"],), daemon=True).start()
+                action, job = enqueue_render_job(p, source="manual")
+                if b.get("run") and action == "enqueued":
+                    threading.Thread(target=run_render_job, args=(job["id"],),
+                                     daemon=True).start()
                     job = {**job, "status": "render চলছে…"}
-                return self._send(201, job)
-            # ai-retry: আবার AI চেষ্টা; সফল হলে scene বদল, না হলে আগের draft-ই থাকবে
-            script, scenes, used, attempts, fallback = generate(
-                p["topic"], p["kind"], p["video_type"], p["emotion"], 30)
-            if not fallback:
-                with LOCK:
-                    p["script"], p["scenes"], p["ai_used"] = script, scenes, used
-                    p["ai_attempts"] = attempts; p["updated"] = now_str(); save_store(STORE)
-            return self._send(200, {"ai_used": used, "fallback": fallback, "project": p})
+                # run:false হলেও scheduler tick job তুলবে
+                return self._send(201, {**job, "enqueue_action": action})
+            # ai-retry: queue item দিয়ে scheduler-এর একই পথে আবার AI চেষ্টা
+            item = {"id": uuid.uuid4().hex[:8], "kind": "ai-retry",
+                    "project_id": p["id"], "topic": p["topic"],
+                    "status": "AI retry queue-তে আছে", "created": now_str(),
+                    **qe.new_item_fields()}
+            with LOCK:
+                action, item = _enqueue_queue_item(item, project=p)
+                save_store(STORE)
+            if action == "enqueued":
+                item = run_ai_retry_job(item)
+            return self._send(200, {"ai_used": p.get("ai_used"),
+                                    "fallback": p.get("ai_used") == "template-fallback",
+                                    "enqueue_action": action, "item": item,
+                                    "project": p})
         if path == "/api/styles/custom":
             name = str(b.get("name", "")).strip()[:60]
             if not name:
                 return self._send(400, {"error": "style-এর নাম দিন"})
-            st = {"id": "custom-" + uuid.uuid4().hex[:8], "name": name, "category": "আমার style",
-                  "bg": b.get("bg", "#111111"), "bg2": b.get("bg2", "#222222"),
-                  "text": b.get("text", "#ffffff"), "accent": b.get("accent", "#ffd400"),
-                  "font": b.get("font", "Hind Siliguri"), "anim": b.get("anim", "pop"),
-                  "transition": "fade", "music_suggestion": "Energetic Promo"}
+            try:
+                colors = _normalize_colors(b)
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+            anim = str(b.get("anim", "pop"))
+            if anim not in ("pop", "slide", "fade", "type"):
+                return self._send(400, {"error": f"anim ঠিক নয়: {anim!r}"})
+            transition = str(b.get("transition", "fade"))
+            if transition not in ("fade", "slide-left", "zoom", "wipe"):
+                return self._send(400, {"error": f"transition ঠিক নয়: {transition!r}"})
+            st = {"id": "custom-" + uuid.uuid4().hex[:8], "name": name,
+                  "category": "আমার style", **colors,
+                  "font": str(b.get("font", "Hind Siliguri"))[:60],
+                  "anim": anim, "transition": transition,
+                  "music_suggestion": str(b.get("music_suggestion",
+                                                "Energetic Promo"))[:60]}
             with LOCK:
                 STORE.setdefault("custom_styles", []).append(st); save_store(STORE)
             return self._send(201, st)
         if path == "/api/styles/favorite":
             sid = str(b.get("style_id", ""))
+            if sid and sid not in STYLE_BY_ID and not _custom_style_by_id(sid):
+                return self._send(400, {"error": f"style পাওয়া যায়নি: {sid!r}"})
             with LOCK:
                 fav = STORE.setdefault("favorites", [])
                 if sid in fav: fav.remove(sid)
@@ -2077,15 +3852,20 @@ class H(BaseHTTPRequestHandler):
                 data = base64.b64decode(b["data_base64"], validate=True)
             except Exception:
                 return self._send(400, {"error": "sample file পড়া যায়নি"})
-            ext = Path(str(b.get("filename", "sample.wav"))).suffix.lower().lstrip(".") or "wav"
-            if ext not in ("wav", "mp3", "m4a", "aac", "ogg", "webm", "flac"):
-                ext = "wav"
-            d = VOICE_DIR; d.mkdir(parents=True, exist_ok=True)
-            for old in d.glob(f"slot-{idx}.*"):
-                old.unlink()
-            (d / f"slot-{idx}.{ext}").write_bytes(data)
+            # type/size/duration/analysis যাচাইসহ; ব্যর্থ হলে পুরনো slot অটুট
+            out = vd.replace_slot_sample(
+                data, str(b.get("filename", "sample.wav")), VOICE_DIR, idx)
+            if not out.get("ok"):
+                return self._send(400, {"error": out.get("error") or
+                                        "sample save হয়নি",
+                                        "analysis": out.get("analysis")})
             sync_voice_metadata()
-            return self._send(201, {"clone_slots": clone_status(), "clone": clone_engine_status()})
+            return self._send(201, {"slot": out["slot"],
+                                    "seconds": out.get("seconds"),
+                                    "analysis": out.get("analysis"),
+                                    "manifest": out.get("manifest"),
+                                    "clone_slots": clone_status(),
+                                    "clone": clone_engine_status()})
         m = re.match(r"^/api/projects/([\w-]+)/audio$", path)
         if m:
             p = next((x for x in STORE["projects"] if x["id"] == m.group(1)), None)
@@ -2097,7 +3877,13 @@ class H(BaseHTTPRequestHandler):
                 return self._send(503, {"error": str(e),
                                         "voice_plan": voice_route_plan(p)})
             with LOCK:
-                p["audio"] = {k: audio[k] for k in ("seconds", "sync_plan", "voice_route", "honest_note", "clone_used_scenes")}
+                p["audio"] = {k: audio.get(k) for k in ("seconds", "sync_plan", "voice_route", "honest_note", "clone_used_scenes", "voice_score")}
+                if not p.get("voice_direction"):
+                    vd.direct_project(p)
+                p["quality"] = quality_gate(
+                    p["scenes"], p.get("research"), p.get("packaging"),
+                    voice_score=audio.get("voice_score"),
+                    audio_score=p["voice_direction"]["score"])
                 save_store(STORE)
             return self._send(200, audio)
         if path == "/api/store/backup":
@@ -2105,25 +3891,55 @@ class H(BaseHTTPRequestHandler):
             f = d / f"store-{datetime.now(TZ).strftime('%Y%m%d-%H%M%S')}.json"
             with LOCK:
                 f.write_text(json.dumps(STORE, ensure_ascii=False, indent=1), encoding="utf-8")
-            return self._send(201, {"backup": str(f), "projects": len(STORE["projects"]),
-                                    "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"]), "assistant": True, "assistant_defaults": _defaults(), "rules": RULES, "duration_options": DURATION_OPTIONS, "voice": {"recognition": "bn-BD", "spoken_reply_default": True}})
+            return self._send(201, {"backup": str(f), "backup_file": f.name,
+                                    "download_url": "/api/store/export",
+                                    "warning": "backup server disk-এ আছে, redeploy-এ "
+                                               "মুছতে পারে — export download করে রেখে দাও।",
+                                    "projects": len(STORE["projects"]),
+                                    "triggers": len(STORE["triggers"]),
+                                    "queue": len(STORE["queue"])})
         if path == "/api/store/import":
             if not isinstance(b.get("projects"), list):
                 return self._send(400, {"error": "ঠিক store JSON লাগবে"})
             with LOCK:
-                for k in ("projects", "triggers", "queue", "custom_styles", "favorites", "settings"):
+                for k in ("projects", "triggers", "queue", "publish_queue",
+                          "drive_queue", "custom_styles", "favorites", "settings"):
                     if k in b: STORE[k] = b[k]
                 save_store(STORE)
             return self._send(200, {"projects": len(STORE["projects"])})
         if path == "/api/triggers":
             t = str(b.get("time", "")).strip()
-            if not re.match(r"^\d{2}:\d{2}$", t):
-                return self._send(400, {"error": "সময় ঠিক করে দিন (যেমন 09:00)"})
-            tr = {"id": uuid.uuid4().hex[:8], "time": t, "topic": str(b.get("topic", ""))[:200],
-                  "kind": b.get("kind", "motion"), "video_type": b.get("video_type", "tutorial"),
-                  "size": b.get("size", "9:16"), "style": b.get("style", "neon-circuit"),
-                  "emotion": b.get("emotion", "উৎসাহী"), "count": max(1, min(10, int(b.get("count", 1)))),
-                  "seconds": int(b.get("seconds", 30)), "enabled": True}
+            if not qe.parse_hhmm(t):
+                return self._send(400, {"error": "সময় ঠিক করে দিন (যেমন 09:00, "
+                                        "ঘণ্টা ০০-২৩, মিনিট ০০-৫৯)"})
+            kind = b.get("kind", "motion")
+            vtype = b.get("video_type", "tutorial")
+            size = b.get("size", "9:16")
+            emotion = b.get("emotion", "উৎসাহী")
+            style = str(b.get("style", "auto") or "auto")
+            if kind not in ("motion", "cartoon"):
+                return self._send(400, {"error": "kind হতে হবে motion/cartoon"})
+            if vtype not in VIDEO_TYPES:
+                return self._send(400, {"error": f"video_type ঠিক নয়: {vtype!r}"})
+            if size not in SIZES:
+                return self._send(400, {"error": f"size ঠিক নয়: {size!r}"})
+            if emotion not in EMOTIONS:
+                return self._send(400, {"error": f"emotion ঠিক নয়: {emotion!r}"})
+            if style not in ("auto", "favorite", "favorites") and \
+                    style not in STYLE_BY_ID and not _custom_style_by_id(style):
+                return self._send(400, {"error": f"style পাওয়া যায়নি: {style!r}"})
+            try:
+                count = max(1, min(10, int(b.get("count", 1))))
+                seconds = int(b.get("seconds", 30))
+            except (TypeError, ValueError):
+                return self._send(400, {"error": "count/seconds সংখ্যা হতে হবে"})
+            tr = {"id": uuid.uuid4().hex[:8], "time": t,
+                  "topic": str(b.get("topic", ""))[:200],
+                  "kind": kind, "video_type": vtype, "size": size,
+                  "style": style, "emotion": emotion, "count": count,
+                  "seconds": seconds, "enabled": True}
+            if b.get("evidence_links") or b.get("sources"):
+                tr["evidence_links"] = b.get("evidence_links") or b.get("sources")
             with LOCK:
                 STORE["triggers"].append(tr)
                 STORE["triggers"].sort(key=lambda x: x["time"]); save_store(STORE)
@@ -2135,13 +3951,27 @@ class H(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "trigger নেই"})
             return self._send(200, {"made_project_ids": run_trigger(tr)})
         if path == "/api/publish/approve-batch":
-            times = [t for t in b.get("times", []) if re.match(r"^\d{2}:\d{2}$", str(t))]
-            made, used = approve_batch(times or None, str(b.get("platform", "both")),
-                                       b.get("project_ids") or None)
-            return self._send(200, {"approved": made, "times": used,
+            raw_times = b.get("times") or []
+            if not isinstance(raw_times, list) or \
+                    any(not qe.parse_hhmm(str(t)) for t in raw_times):
+                return self._send(400, {"error": "times ঠিক সময় হতে হবে (যেমন 19:30)"})
+            platform = str(b.get("platform", "both"))
+            if platform not in ("both", "youtube", "facebook"):
+                return self._send(400, {"error": "platform হতে হবে both/youtube/facebook"})
+            if b.get("project_ids") is not None and \
+                    not isinstance(b.get("project_ids"), list):
+                return self._send(400, {"error": "project_ids list হতে হবে"})
+            out = approve_batch_detailed(raw_times or None, platform,
+                                         b.get("project_ids") or None)
+            return self._send(200, {"approved": out["approved"],
+                "skipped": out["skipped"], "times": out["times"],
                 "publish_queue": STORE.get("publish_queue", []),
                 "connected": publish_connected(),
-                "note": "একবার approve হয়েছে; সময়মতো serially যাবে। YouTube/Facebook যুক্ত না হলে ready হয়ে অপেক্ষা করবে।"})
+                "publisher_implemented": PUBLISHER_IMPLEMENTED,
+                "note": "শুধু rendered+quality-pass ভিডিও approve হয়েছে; "
+                        "সময়মতো serially যাবে। YouTube/Facebook যুক্ত না হলে "
+                        "ready হয়ে অপেক্ষা করবে, token থাকলেও publisher না "
+                        "থাকলে waiting_publisher — publish হয়নি।"})
         if path == "/api/publish/check":
             return self._send(200, {"acted": publish_due_check(),
                                     "publish_queue": STORE.get("publish_queue", [])})
@@ -2166,20 +3996,68 @@ class H(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "কিছু বলো/লেখো"})
             return self._send(200, assistant_command(text, confirmed=bool(b.get("confirmed"))))
         if path in ("/api/settings", "/api/agent/arrange"):
-            # drag-drop সাজানো মানুষও পারবে, agent-ও পারবে (একই কাঠামো)
+            # drag-drop সাজানো মানুষও পারবে, agent-ও পারবে (একই কাঠামো);
+            # অজানা id crash নয়, স্পষ্ট 400
+            updates = {}
+            if "provider_order" in b:
+                order = b["provider_order"]
+                known = [p["id"] for p in PROVIDERS]
+                if not isinstance(order, list) or not order or \
+                        any(str(x) not in known for x in order):
+                    return self._send(400, {"error": "provider_order-এ শুধু "
+                                            f"এই id চলবে: {', '.join(known)}"})
+                updates["provider_order"] = tc.rotation_order(
+                    [str(x) for x in order], known)
+            if "style_order" in b:
+                order = b["style_order"]
+                known_styles = set(STYLE_BY_ID) | \
+                    {x["id"] for x in STORE.get("custom_styles", [])}
+                if not isinstance(order, list) or \
+                        any(str(x) not in known_styles for x in order):
+                    return self._send(400, {"error": "style_order-এ অজানা style id আছে"})
+                updates["style_order"] = [str(x) for x in order]
+            if "section_order" in b:
+                order = b["section_order"]
+                known_sections = {"new", "projects", "editor", "voice",
+                                  "triggers", "queue", "ai", "assistant",
+                                  "schedule", "settings", "video", "home"}
+                if not isinstance(order, list) or \
+                        any(str(x) not in known_sections for x in order):
+                    return self._send(400, {"error": "section_order-এ অজানা section আছে"})
+                updates["section_order"] = [str(x) for x in order]
+            if "fixed_voice" in b:
+                if b["fixed_voice"] not in ("gemini", "google-free", "clone"):
+                    return self._send(400, {"error": "fixed_voice হতে হবে "
+                                            "gemini/google-free/clone"})
+                updates["fixed_voice"] = b["fixed_voice"]
             with LOCK:
-                for k in ("provider_order", "style_order", "section_order"):
-                    if isinstance(b.get(k), list) and b[k]:
-                        STORE["settings"][k] = [str(x) for x in b[k]]
-                if b.get("fixed_voice") in ("gemini", "google-free", "clone"):
-                    STORE["settings"]["fixed_voice"] = b["fixed_voice"]
+                STORE["settings"].update(updates)
                 save_store(STORE)
             return self._send(200, {"settings": STORE["settings"],
-                                    "providers": provider_status(STORE["settings"]["provider_order"])})
+                                    "providers": provider_status(_provider_order()),
+                                    "voice_plan": voice_route_plan()})
         return self._send(404, {"error": "পাওয়া যায়নি"})
 
-    def do_PUT(self):
-        m = re.match(r"^/api/projects/([\w-]+)$", self.path.split("?")[0])
+    def _do_put(self):
+        path = self.path.split("?")[0]
+        m = re.match(r"^/api/triggers/([\w-]+)$", path)
+        if m:
+            b = self._body()
+            with LOCK:
+                tr = next((x for x in STORE["triggers"]
+                           if x["id"] == m.group(1)), None)
+                if not tr:
+                    return self._send(404, {"error": "trigger নেই"})
+                snapshot = copy.deepcopy(tr)
+                try:
+                    update_trigger(tr, b)
+                except ValueError as e:
+                    tr.clear(); tr.update(snapshot)  # অর্ধেক edit save নয়
+                    return self._send(400, {"error": str(e)})
+                STORE["triggers"].sort(key=lambda x: x.get("time", ""))
+                save_store(STORE)
+            return self._send(200, tr)
+        m = re.match(r"^/api/projects/([\w-]+)$", path)
         if not m:
             return self._send(404, {"error": "পাওয়া যায়নি"})
         b = self._body()
@@ -2187,25 +4065,27 @@ class H(BaseHTTPRequestHandler):
             p = next((x for x in STORE["projects"] if x["id"] == m.group(1)), None)
             if not p:
                 return self._send(404, {"error": "project নেই"})
-            for k in ("topic", "kind", "video_type", "size", "style", "emotion", "script",
-                      "scenes", "stage", "colors", "voice", "voice_style", "music", "music_volume", "logo", "cartoon"):
-                if k in b:
-                    p[k] = b[k]
-            if p.get("voice_style") not in vd.VOICE_STYLES:
-                p["voice_style"] = "auto"
-            vd.direct_project(p)  # edit হলেই direction নতুন করে বসে
-            p["updated"] = now_str(); save_store(STORE)
+            snapshot = copy.deepcopy(p)
+            try:
+                update_project(p, b)
+            except ValueError as e:
+                p.clear(); p.update(snapshot)  # অর্ধেক edit save নয়
+                return self._send(400, {"error": str(e)})
+            save_store(STORE)
         return self._send(200, p)
 
-    def do_DELETE(self):
+    def _do_delete(self):
         path = self.path.split("?")[0]
         m = re.match(r"^/api/instructions/custom/([\w-]+)$", path)
         if m:
             st = _instr_store()
             before = len(st["custom_instructions"])
             st["custom_instructions"] = [x for x in st["custom_instructions"] if x["id"] != m.group(1)]
+            deleted = before - len(st["custom_instructions"])
+            if not deleted:
+                return self._send(404, {"error": "custom instruction নেই"})
             with LOCK: save_store(STORE)
-            return self._send(200, {"deleted": before - len(st["custom_instructions"])})
+            return self._send(200, {"deleted": deleted})
         if path == "/api/clone-samples/master":
             d = VOICE_DIR
             removed = 0
@@ -2213,17 +4093,23 @@ class H(BaseHTTPRequestHandler):
                 for f in list(d.glob("master.*")) + list(d.glob("slot-*.*")) + [d / "manifest.json"]:
                     if f.exists():
                         f.unlink(); removed += 1
+            if not removed:
+                return self._send(404, {"error": "clone sample নেই"})
             sync_voice_metadata()
             return self._send(200, {"deleted": removed, "clone": clone_engine_status(),
                                     "clone_slots": clone_status()})
-        m = re.match(r"^/api/(projects|triggers|queue|publish_queue)/([\w-]+)$", path)
+        m = re.match(r"^/api/(projects|triggers|queue|publish_queue|drive_queue|custom_styles)/([\w-]+)$", path)
         if not m:
             return self._send(404, {"error": "পাওয়া যায়নি"})
         with LOCK:
-            before = len(STORE[m.group(1)])
-            STORE[m.group(1)] = [x for x in STORE[m.group(1)] if x["id"] != m.group(2)]
+            before = len(STORE.get(m.group(1), []))
+            STORE[m.group(1)] = [x for x in STORE.get(m.group(1), [])
+                                 if x.get("id") != m.group(2)]
+            deleted = before - len(STORE[m.group(1)])
+            if not deleted:
+                return self._send(404, {"error": "পাওয়া যায়নি — মুছার কিছু নেই"})
             save_store(STORE)
-        return self._send(200, {"deleted": before - len(STORE[m.group(1)])})
+        return self._send(200, {"deleted": deleted})
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8765"))

@@ -37,7 +37,15 @@ def main():
             check(f"{secs//60} মিনিট: hook প্রথম, CTA শেষ, warning আছে",
                   p["scenes"][0]["type"] == "hook" and p["scenes"][-1]["type"] == "cta"
                   and any(s["type"] == "warning" for s in p["scenes"]))
-            check(f"{secs//60} মিনিট: quality gate pass", p["quality"]["passed"], str(p["quality"]))
+            # draft অবস্থায় আসল voice হয়নি: voice unknown, তাই pass নয়
+            # (direction score audio stage-এ, voice-এ দ্বিগুণ গণনা নয়);
+            # জানা stage-গুলোতে প্রায় পুরো নম্বর + hard gate ঠিক থাকবে
+            q = p["quality"]
+            check(f"{secs//60} মিনিট: quality সৎ (voice unknown, pass নয়)",
+                  q["hard_gates_ok"] and not q["passed"]
+                  and q["stage_scores"]["voice"] is None
+                  and q["stage_scores"]["audio_script_clone"] is not None
+                  and q["score"] >= 0.9 * q["score_max_known"], str(q))
         p = call("/api/projects", {"topic": "মোবাইল অ্যাপ ফ্রি AI", "seconds": 300})
         sc = p["scenes"]
         check("sync: start/end পরপর, ফাঁক নেই",

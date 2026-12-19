@@ -15,14 +15,21 @@ App নিজে automatically চালায় (হাতে বানান�
 - scene transition slide/fade/zoom ঘুরিয়ে, 24fps মসৃণ
 - নিচে dot indicator নেই, page/scene সংখ্যাও নেই; শুধু সরু progress bar
 
-ffmpeg: system-এরটা, না হলে imageio-ffmpeg-এর bundled binary।"""
-import math, random, shutil, subprocess, sys
+ffmpeg: system-এরটা, না হলে imageio-ffmpeg-এর bundled binary।
+
+v17: render-এর আগে icon mismatch gate (motion_design.apply_icon_gate),
+project-এর style (72 style / custom_style / colors) থেকে প্রতি scene-এর
+template (style_to_template) — style বদলালে palette/pattern/layout
+ঝোঁক/anim/transition সত্যিই বদলায়; সিদ্ধান্তের record
+project["render_design"]-এ থাকে।"""
+import base64, io, math, random, re, shutil, subprocess, sys
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 import motion_design as md
+import studio_data as sd  # v17: 72 style render-এ পৌঁছায়
 
 SIZES = {"9:16": (540, 960), "16:9": (960, 540), "1:1": (720, 720), "4:5": (720, 900)}
 
@@ -138,7 +145,7 @@ def fit_text(draw, text, base_size, max_w, max_lines, bold=True, min_size=20):
     ফেরত: (font, lines, overflow) — overflow True মানে floor-এও
     বাক্সে ধরেনি; তখন scene ভাগ করাই নিয়ম (split_scenes_for_readability),
     font আরও ছোট করা নয়।"""
-    size = int(base_size)
+    size = max(int(base_size), int(min_size))  # floor-এর নিচে শুরুও নয়
     while True:
         font = _font(size, bold=bold)
         lines = _wrap(draw, text, font, max_w)
@@ -185,27 +192,31 @@ def spoken_count(timings, t_in):
 
 
 # ---------- v16 scene split: floor-এও না ধরলে scene ভাগ, font নয় ----------
-def _text_specs(scene, W):
+def _text_specs(scene, W, H=None):
     """_scene_frame-এর বাক্সগুলোর হুবহু মাপ — split-এর সিদ্ধান্ত আর
-    আঁকার মাপ যেন কখনো আলাদা না হয়।"""
+    আঁকার মাপ যেন কখনো আলাদা না হয়। Base মাপ প্রস্থ ও উচ্চতা দুটোতেই
+    বাঁধা: 16:9-তে শুধু W ধরলে title 84px হয়ে frame ছাড়িয়ে যেত।"""
+    H = H or int(W * 16 / 9)
     margin = int(W * 0.08)
     return {
         "title": {"text": str(scene.get("title") or ""),
-                  "base": int(W * 0.088), "max_w": W - 2 * margin,
+                  "base": min(int(W * 0.088), int(H * 0.105)),
+                  "max_w": W - 2 * margin,
                   "max_lines": 3, "floor": font_floor("title", W),
                   "bold": True},
         "sub": {"text": str(scene.get("sub") or ""),
-                "base": max(19, W // 25), "max_w": W - 2 * margin,
+                "base": min(max(19, W // 25), max(19, int(H * 0.045))),
+                "max_w": W - 2 * margin,
                 "max_lines": 2, "floor": font_floor("sub", W),
                 "bold": False},
         "subtitle": {"text": str(scene.get("subtitle")
                                  or scene.get("voice_line") or ""),
-                     "base": max(20, W // 24),
+                     "base": min(max(20, W // 24), max(20, int(H * 0.048))),
                      "max_w": W - 2 * margin - 28,
                      "max_lines": 3, "floor": font_floor("subtitle", W),
                      "bold": True},
         "kicker": {"text": _clean_kicker(scene),
-                   "base": max(19, W // 24),
+                   "base": min(max(19, W // 24), max(19, int(H * 0.048))),
                    "max_w": W - 2 * margin - 40,
                    "max_lines": 1, "floor": font_floor("kicker", W),
                    "bold": True},
@@ -279,7 +290,7 @@ def split_scene_for_readability(scene, size_key="9:16"):
     from PIL import Image, ImageDraw
     W, _H = SIZES.get(size_key, (540, 960))
     draw = ImageDraw.Draw(Image.new("RGB", (8, 8)))
-    specs = _text_specs(scene, W)
+    specs = _text_specs(scene, W, _H)
     greedy = {k: _greedy_chunks(draw, s["text"], s)
               for k, s in specs.items()}
     parts = max(len(v) for v in greedy.values())
@@ -399,7 +410,7 @@ def _background(W, H, tpl, idx, elapsed):
     # animated vertical gradient (wave দিয়ে ধীরে নড়ে)
     for y in range(0, H, 3):
         f = y / H + 0.05 * math.sin(elapsed * 0.7 + y / H * 3.1)
-        d.line([(0, y), (W, y)], fill=_mix(top, bot, _clamp01(f)))
+        d.line([(0, y), (W, y)], fill=_mix(top, bot, _clamp01(f)), width=3)
     pat = tpl["pattern"]
     ink_a = 46 if light else 60
     if pat == "orbs":
@@ -460,7 +471,7 @@ def _background(W, H, tpl, idx, elapsed):
         cx, cy = W * 0.5, H * 1.02
         d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=hl + (36,))
     elif pat == "confetti":
-        rng = random.Random(700 + idx)
+        rng = random.Random(700 + idx + int(tpl.get("pattern_seed") or 0))
         cols = [accent, hl, (255, 255, 255), (244, 114, 182)]
         for n in range(34):
             px = rng.random() * W
@@ -487,7 +498,7 @@ def _background(W, H, tpl, idx, elapsed):
         d.ellipse([cx - r * 0.6, cy - r * 0.6, cx + r * 0.6, cy + r * 0.6],
                   outline=accent + (26,), width=2)
     # rising particles (সব template-এ হালকা জীবন্ত ভাব; light-এ accent রঙে)
-    rng = random.Random(1000 + idx)
+    rng = random.Random(1000 + idx + int(tpl.get("pattern_seed") or 0))
     pcol = accent if light else (255, 255, 255)
     for _ in range(20):
         px = rng.random() * W
@@ -507,7 +518,7 @@ def _background(W, H, tpl, idx, elapsed):
     vmax = 46 if light else 118
     for y in range(int(H * 0.72), H, 3):
         a = int(vmax * (y - H * 0.72) / (H * 0.28))
-        d.line([(0, y), (W, y)], fill=(0, 0, 0, a))
+        d.line([(0, y), (W, y)], fill=(0, 0, 0, a), width=3)
     return img
 
 
@@ -837,17 +848,18 @@ def _draw_icon(d, icon, cx, cy, r, ink, accent, badge_bg):
         d.ellipse([cx - s * 0.8, cy - s * 0.8, cx + s * 0.8, cy + s * 0.8], fill=ink)
 
 
-def _icon_badge(img, d, scene, tpl, W, H, t_in, elapsed, layout):
+def _icon_badge(img, d, scene, tpl, W, H, t_in, elapsed, layout, bias="center"):
     """Icon badge: pop-in, float, pulse ring, হালকা sway। layout অনুযায়ী সাজ।"""
     pop = _ease_out_back(t_in / 0.45)
     if pop <= 0.01 or layout == "text":
         return
     hl = tpl["highlight"]
     cx = W / 2 + 5 * math.sin(elapsed * 1.3)
-    cy = H * 0.185 + 7 * math.sin(elapsed * 1.6)
+    cy = H * (0.165 if bias == "top" else 0.205 if bias == "low" else 0.185) \
+        + 7 * math.sin(elapsed * 1.6)
     r = W * 0.105 * pop
     if layout == "phone":
-        pw, ph = W * 0.34, H * 0.30
+        pw, ph = W * 0.32, H * 0.26  # kicker chip-এর সঙ্গে overlap নয়
         _rr(d, [cx - pw / 2, cy - ph / 2, cx + pw / 2, cy + ph / 2],
                             radius=int(W * 0.045), outline=hl + (190,), width=4)
         _rr(d, [cx - pw / 2 + 8, cy - ph / 2 + 8, cx + pw / 2 - 8, cy + ph / 2 - 8],
@@ -865,16 +877,19 @@ def _icon_badge(img, d, scene, tpl, W, H, t_in, elapsed, layout):
               outline=(255, 255, 255, 160) if not tpl["light"] else (255, 255, 255, 200),
               width=3)
     icon = str(scene.get("icon") or "bolt")
-    if icon not in md.ICON_NAMES:
-        icon = md.detect_icon(str(scene.get("voice_line", "")) + " " + str(scene.get("title", "")))
+    rec = scene.get("icon_gate") or {}
+    if rec.get("icon") != icon:
+        # render_mp4 gate চালিয়ে থাকলে তার সিদ্ধান্তই শেষ কথা; সরাসরি
+        # frame আঁকা হলেও ভুল icon যাবে না (শেষ দেয়াল)।
+        icon = md.icon_gate(scene)["icon"]
     _draw_icon(d, icon, cx, cy, r, tpl["badge_ink"], tpl["accent"], hl)
 
 
 def _chart_bars(d, tpl, W, H, t_in, y_top):
     """layout=chart: animated bar chart (সংখ্যা দাবি নয়, শুধু visual)।"""
     margin = int(W * 0.14)
-    bw = int(W * 0.11)
-    gap = int(W * 0.055)
+    gap = int(W * 0.04)
+    bw = (W - 2 * margin - gap * 4) // 5  # শেষ bar ডান margin ছাড়াবে না
     base = y_top + int(H * 0.115)
     heights = (0.38, 0.58, 0.46, 0.82, 1.0)
     x = margin
@@ -890,10 +905,15 @@ def _chart_bars(d, tpl, W, H, t_in, y_top):
 
 
 # ---------- kinetic typography ----------
-def _kinetic_title(d, title, tpl, W, H, t_in, dur, y_frac=0.335):
+def _kinetic_title(d, title, tpl, W, H, t_in, dur, y_frac=0.335,
+                   base_size=None, anim="pop"):
     margin = int(W * 0.08)
-    tf, lines, _overflow = fit_text(d, title, int(W * 0.088),
-                                    W - 2 * margin, max_lines=3, min_size=font_floor("title", W))
+    base = int((base_size or int(W * 0.088)) * float(tpl.get("title_scale") or 1.0))
+    # zoom (1.045x) + pop overshoot-এর জায়গা রেখে fit — নইলে পূর্ণ
+    # প্রস্থের line zoom-এর সময় দুই পাশ ছাড়িয়ে যেত
+    tf, lines, _overflow = fit_text(d, title, base,
+                                    (W - 2 * margin) / 1.08, max_lines=3,
+                                    min_size=font_floor("title", W))
     base_size = tf.size
     words = [ln.split() for ln in lines]
     total_words = sum(len(w) for w in words) or 1
@@ -915,12 +935,26 @@ def _kinetic_title(d, title, tpl, W, H, t_in, dur, y_frac=0.335):
             p = _clamp01((t_in - start) / 0.34)
             if p > 0:
                 pop = _ease_out_back(p)
-                size = max(10, int(base_size * zoom * (0.55 + 0.45 * pop)))
+                ease = _ease_out_cubic(p)
+                if anim == "slide":
+                    size = max(10, int(base_size * zoom))
+                    dx, dy = (1 - ease) * (90 if wi % 2 == 0 else -90), 0
+                    alpha = int(255 * _clamp01(p * 1.6))
+                elif anim == "fade":
+                    size = max(10, int(base_size * zoom))
+                    dx = dy = 0
+                    alpha = int(255 * ease)
+                elif anim == "type":
+                    size = max(10, int(base_size * zoom))
+                    dx = dy = 0
+                    alpha = 255 if p > 0.12 else int(255 * p / 0.12)
+                else:  # pop
+                    size = max(10, int(base_size * zoom * (0.55 + 0.45 * pop)))
+                    dy = (1 - ease) * 46
+                    dx = (1 - ease) * (26 if wi % 2 == 0 else -26)
+                    alpha = int(255 * _clamp01(p * 1.6))
                 wf = _font(size)
                 w_now = _text_w(d, w, wf)
-                dy = (1 - _ease_out_cubic(p)) * 46
-                dx = (1 - _ease_out_cubic(p)) * (26 if wi % 2 == 0 else -26)
-                alpha = int(255 * _clamp01(p * 1.6))
                 last = (wi == total_words - 1)
                 col = hl_word if last else tpl["text"]
                 _draw_text(d, (x + (ww - w_now) / 2 + dx, y + dy), w, wf,
@@ -952,7 +986,84 @@ def _clean_kicker(scene):
                 str(scene.get("type") or ""), "দেখুন")
 
 
-def _scene_frame(scene, idx, total, size_key, t_in, dur, elapsed, total_dur, tpl):
+def _logo_overlay(project, W, H):
+    """Editor-এর logo (text/image + corner) থেকে একবার overlay বানাও।
+    Return (overlay_rgba, x, y, record) অথবা (None, 0, 0, record)।
+    Image data URL decode না হলে text-এ fallback + সৎ warning record-এ;
+    চুপচাপ logo বাদ নয়। নিচের corner subtitle বাক্সের উপরে বসে,
+    যাতে logo লেখা ঢাকে না।"""
+    from PIL import Image, ImageDraw
+    logo = (project or {}).get("logo") or {}
+    if not isinstance(logo, dict):
+        return None, 0, 0, {"applied": False, "warning": "logo ঠিক আকারে নেই"}
+    text = str(logo.get("text") or "").strip()[:100]
+    image = str(logo.get("image") or "").strip()
+    corner = logo.get("corner") if logo.get("corner") in (
+        "top-right", "top-left", "bottom-right", "bottom-left") else "top-right"
+    if not text and not image:
+        return None, 0, 0, {"applied": False, "corner": corner}
+    try:
+        size = int(logo.get("size") or 64)
+    except (TypeError, ValueError):
+        size = 64
+    size = max(16, min(256, size))
+    scale = W / 540.0
+    overlay, kind, warning = None, None, None
+    if image:
+        m = re.match(r"^data:image/(?:png|jpeg|webp|gif);base64,(.+)$",
+                     image, re.S)
+        if m:
+            try:
+                raw = base64.b64decode(m.group(1), validate=False)
+                img = Image.open(io.BytesIO(raw)).convert("RGBA")
+                target_h = max(24, min(int(size * scale),
+                                       int(min(W, H) * 0.22)))
+                ratio = target_h / max(1, img.height)
+                target_w = max(1, int(img.width * ratio))
+                if target_w > int(W * 0.45):
+                    target_w = int(W * 0.45)
+                    target_h = max(1, int(img.height * target_w
+                                          / max(1, img.width)))
+                overlay = img.resize((target_w, target_h), Image.LANCZOS)
+                kind = "image"
+            except Exception as e:
+                warning = f"logo ছবি পড়া যায়নি ({type(e).__name__})"
+        else:
+            warning = "logo image data URL নয়"
+    if overlay is None and text:
+        font_size = max(14, min(64, int(size * 0.42 * scale)))
+        font = _font(font_size)
+        probe = ImageDraw.Draw(Image.new("RGBA", (8, 8)))
+        while font_size > 13 and _text_w(probe, text, font) > W * 0.55:
+            font_size = int(font_size * 0.9)
+            font = _font(font_size)
+        tw = int(_text_w(probe, text, font))
+        pad_x, pad_y = int(14 * scale) + 4, int(8 * scale) + 3
+        overlay = Image.new("RGBA", (tw + 2 * pad_x,
+                                     font_size + 2 * pad_y + 4), (0, 0, 0, 0))
+        d = ImageDraw.Draw(overlay, "RGBA")
+        d.rounded_rectangle([0, 0, overlay.width - 1, overlay.height - 1],
+                            radius=min(16, overlay.height // 2),
+                            fill=(0, 0, 0, 150))
+        _draw_text(d, (pad_x, pad_y), text, font, (255, 255, 255, 255))
+        kind = "text"
+    if overlay is None:
+        return None, 0, 0, {"applied": False, "corner": corner,
+                            "warning": warning or "logo বানানো যায়নি"}
+    margin = int(W * 0.035)
+    x = margin if corner.endswith("left") else W - margin - overlay.width
+    if corner.startswith("top"):
+        y = int(H * 0.018)
+    else:  # subtitle বাক্সের উপরে — লেখা ঢাকবে না
+        y = max(margin, H - int(H * 0.22) - overlay.height)
+    record = {"applied": True, "kind": kind, "corner": corner,
+              "size_px": [overlay.width, overlay.height],
+              "warning": warning}
+    return overlay, x, y, record
+
+
+def _scene_frame(scene, idx, total, size_key, t_in, dur, elapsed, total_dur, tpl,
+                 logo=None):
     from PIL import Image, ImageDraw
     W, H = SIZES.get(size_key, (540, 960))
     img = _background(W, H, tpl, idx, elapsed).convert("RGBA")
@@ -960,25 +1071,34 @@ def _scene_frame(scene, idx, total, size_key, t_in, dur, elapsed, total_dur, tpl
     margin = int(W * 0.08)
     hl = tpl["highlight"]
     layout = str(scene.get("layout") or "text-icon")
+    bias = str(tpl.get("layout_bias") or "center")
+    specs = _text_specs(scene, W, H)
 
     # kicker chip: বাঁ দিক থেকে slide-in। Page/scene সংখ্যা কখনো নয় —
     # kicker-এ সংখ্যা থাকলেও (ধাপ ১, 1/6) সরিয়ে অর্থবহ লেখা রাখা হয়।
     kicker = _clean_kicker(scene)
-    kf, _klines, _kov = fit_text(d, kicker, max(19, W // 24),
-                                 W - 2 * margin - 40, max_lines=1, min_size=font_floor("kicker", W))
-    kw = _text_w(d, kicker, kf) + 40
+    kf, _klines, _kov = fit_text(d, kicker, specs["kicker"]["base"],
+                                 specs["kicker"]["max_w"], max_lines=1,
+                                 min_size=font_floor("kicker", W))
+    kw = min(_text_w(d, kicker, kf) + 40, W - 2 * margin)  # chip frame-এর বাইরে নয়
     kp = _ease_out_back(t_in / 0.4)
-    kx = margin - (1 - kp) * (kw + margin)
+    if bias == "side-chip":
+        kx = (W - margin - kw) + (1 - kp) * (kw + margin)
+    else:
+        kx = margin - (1 - kp) * (kw + margin)
     ky = int(H * 0.055)
     d.rounded_rectangle([kx, ky, kx + kw, ky + kf.size + 20], radius=18, fill=hl)
     _draw_text(d, (kx + 20, ky + 7), kicker, kf, tpl["chip_ink"])
     # scene counter/page সংখ্যা নেই (Tahsan-এর নির্দেশ) — শুধু নিচে progress bar
 
-    _icon_badge(img, d, scene, tpl, W, H, t_in, elapsed, layout)
+    _icon_badge(img, d, scene, tpl, W, H, t_in, elapsed, layout, bias)
 
     title = str(scene.get("title") or "")
-    y = _kinetic_title(d, title, tpl, W, H, t_in, dur,
-                       y_frac=0.30 if layout == "text" else 0.335)
+    y_frac = (0.30 if layout == "text" else
+              0.315 if bias == "top" else 0.355 if bias == "low" else 0.335)
+    y = _kinetic_title(d, title, tpl, W, H, t_in, dur, y_frac=y_frac,
+                       base_size=specs["title"]["base"],
+                       anim=str(tpl.get("anim") or "pop"))
 
     if layout == "chart":
         _chart_bars(d, tpl, W, H, t_in, y + 8)
@@ -989,8 +1109,8 @@ def _scene_frame(scene, idx, total, size_key, t_in, dur, elapsed, total_dur, tpl
     if sub:
         sp = _ease_out_cubic((t_in - 0.45) / 0.5)
         if sp > 0:
-            sf, sub_lines, _sov = fit_text(d, sub, max(19, W // 25),
-                                           W - 2 * margin, max_lines=2,
+            sf, sub_lines, _sov = fit_text(d, sub, specs["sub"]["base"],
+                                           specs["sub"]["max_w"], max_lines=2,
                                            bold=False, min_size=font_floor("sub", W))
             sy = y + 16 + (1 - sp) * 30
             for ln in sub_lines:
@@ -1001,8 +1121,9 @@ def _scene_frame(scene, idx, total, size_key, t_in, dur, elapsed, total_dur, tpl
     # subtitle karaoke: চলতি শব্দ highlight + একটু বড়
     line = str(scene.get("subtitle") or scene.get("voice_line") or "")
     if line:
-        bf, blines, _bov = fit_text(d, line, max(20, W // 24),
-                                    W - 2 * margin - 28, max_lines=3,
+        # চলতি শব্দ 1.10x বড় হয় — তার জায়গা রেখে fit, বাক্স ছাড়াবে না
+        bf, blines, _bov = fit_text(d, line, specs["subtitle"]["base"],
+                                    specs["subtitle"]["max_w"] - 16, max_lines=3,
                                     min_size=font_floor("subtitle", W))
         timings = scene.get("word_timings") or word_timings(line, dur)
         spoken_now = spoken_count(timings, t_in)
@@ -1037,13 +1158,17 @@ def _scene_frame(scene, idx, total, size_key, t_in, dur, elapsed, total_dur, tpl
                 current = (seen == spoken)
                 col = tpl["karaoke"] if seen <= spoken else tpl["subtitle_text"]
                 if current:
-                    big = _font(int(bf.size * 1.14))
+                    big = _font(int(bf.size * 1.10))
                     bw_ = _text_w(d, w, big)
                     _draw_text(d, (x + (ww - bw_) / 2, yy - int(bf.size * 0.07)), w, big, col)
                 else:
                     _draw_text(d, (x, yy), w, bf, col)
                 x += ww + gap
             yy += int(bf.size * 1.34)
+
+    # logo (editor-এর text/image, corner অনুযায়ী) — প্রতি frame-এ
+    if logo and logo[0] is not None:
+        img.alpha_composite(logo[0], (int(logo[1]), int(logo[2])))
 
     # progress bar: সরু, গোল মাথা, glow — dot নেই
     bar_y = H - 10
@@ -1077,6 +1202,40 @@ def _transition(prev, cur, p, W, H, kind=0):
     return out
 
 
+def _project_style(project):
+    """Project থেকে render style: custom_style/style_def dict (server
+    custom style save থেকে পাঠাবে) > 72 style-এর id > project colors।
+    ফেরত (style|None, source|None, warning|None) — custom id আছে কিন্তু
+    data আসেনি হলে warning, নীরবে অন্য look নয়।"""
+    for key in ("custom_style", "style_def"):
+        val = project.get(key)
+        if isinstance(val, dict) and (val.get("bg") or val.get("accent")
+                                      or val.get("name")):
+            return dict(val), key, None
+    sid = str(project.get("style") or "")
+    found = sd.style_by_id(sid)
+    if found:
+        return dict(found), "studio_data:72", None
+    colors = project.get("colors")
+    if isinstance(colors, dict) and any(colors.get(k) for k in
+                                        ("bg", "bg2", "text", "accent")):
+        style = {"id": sid or "custom-colors",
+                 "name": project.get("style_name") or sid or "Custom colors",
+                 "category": project.get("style_category") or "",
+                 "font": project.get("style_font") or "",
+                 "anim": project.get("style_anim") or "",
+                 "transition": project.get("style_transition") or "",
+                 **{k: colors.get(k) for k in ("bg", "bg2", "text", "accent")}}
+        warn = (f"custom style {sid}-এর পুরো data render-এ আসেনি, "
+                "project colors দিয়ে render হচ্ছে"
+                if sid.startswith("custom-") else None)
+        return style, "project.colors", warn
+    if sid:
+        return None, None, (f"style {sid!r} render-এ পৌঁছায়নি "
+                            "(custom style data নেই) — base template দিয়ে render")
+    return None, None, None
+
+
 def render_mp4(project, audio_file, out_mp4, fps=24):
     """Scene + mixed audio -> MP4। সফল হলে Path, না হলে exception (সৎ)।"""
     exe = _ffmpeg()
@@ -1085,16 +1244,52 @@ def render_mp4(project, audio_file, out_mp4, fps=24):
     scenes = project.get("scenes") or []
     if not scenes:
         raise RuntimeError("scene নেই")
+    fps = int(fps) if str(fps).isdigit() and 12 <= int(fps) <= 60 else 24
     size_key = project.get("size", "9:16")
+    # v17: ভুল icon render হবে না — split-এর আগে gate (ভাগগুলো সঠিক
+    # icon-ই পায়), সিদ্ধান্তের record project-এ থাকে।
+    icon_records = md.apply_icon_gate(scenes)
     # v16: font floor-এও লেখা না ধরলে scene ভাগ (মোট সময় একই থাকে,
     # তাই তৈরি audio sync অটুট); font floor-এর নিচে নামে না।
     scenes = split_scenes_for_readability(scenes, size_key)
     W, H = SIZES.get(size_key, (540, 960))
-    total_dur = sum(float(s.get("seconds", 5)) for s in scenes)
+    def _dur(s):
+        try:
+            return max(0.1, float(s.get("seconds", 5)))
+        except (TypeError, ValueError):
+            return 5.0
+    total_dur = sum(_dur(s) for s in scenes)
     # template: scene-এ থাকলে সেটা, না হলে app নিজে বাছে (পরপর একই নয়)
     tpl_ids = md.choose_templates(scenes, project.get("video_type", "tutorial"),
                                   project.get("kind", "motion"),
                                   project.get("topic", ""))
+    # v17: style থাকলে প্রতি scene-এর template style-এর রং/pattern দিয়ে;
+    # না থাকলে আগের 10 template-ই (আচরণ বদলায় না)।
+    style, style_source, style_warning = _project_style(project)
+    if style:
+        templates = md.style_templates_for_scenes(style, tpl_ids)
+    else:
+        templates = [md.template_by_id(t) or md.TEMPLATES[0] for t in tpl_ids]
+    logo_overlay = _logo_overlay(project, W, H)
+    project["render_design"] = {
+        "logo": logo_overlay[3],
+        "icon_gate": icon_records,
+        "style": {"id": (style or {}).get("id"), "name": (style or {}).get("name"),
+                  "source": style_source, "warning": style_warning,
+                  "font_name": templates[0].get("font_name") if style else None,
+                  "font_applied": False if style else None,
+                  "layout_bias": templates[0].get("layout_bias") if style else None,
+                  "anim": templates[0].get("anim") if style else None,
+                  "transition": templates[0].get("transition") if style else None},
+        "templates": [{"id": t["id"], "base_template": t.get("base_template", t["id"]),
+                       "pattern": t["pattern"],
+                       "bg_top": md.color_hex(t["bg_top"]),
+                       "bg_bottom": md.color_hex(t["bg_bottom"]),
+                       "accent": md.color_hex(t["accent"]),
+                       "highlight": md.color_hex(t["highlight"]),
+                       "fixes": t.get("fixes", [])} for t in templates],
+        "contrast": md.contrast_report(templates),
+    }
     cmd = [exe, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{W}x{H}", "-r", str(fps), "-i", "-"]
     if audio_file and Path(audio_file).exists():
@@ -1109,15 +1304,18 @@ def render_mp4(project, audio_file, out_mp4, fps=24):
     trans = 0.38
     try:
         for idx, scene in enumerate(scenes):
-            dur = float(scene.get("seconds", 5))
+            dur = _dur(scene)
             frames = max(1, int(round(dur * fps)))
-            tpl = md.template_by_id(tpl_ids[idx]) or md.TEMPLATES[0]
+            tpl = templates[idx]
             for f in range(frames):
                 t_in = f / fps
                 img = _scene_frame(scene, idx, len(scenes), size_key,
-                                   t_in, dur, elapsed + t_in, total_dur, tpl)
+                                   t_in, dur, elapsed + t_in, total_dur, tpl,
+                                   logo=logo_overlay)
                 if prev_last is not None and t_in < trans:
-                    img = _transition(prev_last, img, t_in / trans, W, H, idx % 3)
+                    kind = {"fade": 1, "zoom": 2}.get(
+                        tpl.get("transition"), 0) if style else idx % 3
+                    img = _transition(prev_last, img, t_in / trans, W, H, kind)
                 proc.stdin.write(img.tobytes())
                 if f == frames - 1:
                     prev_last = img

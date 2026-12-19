@@ -20,6 +20,8 @@
 7. Movement অর্থবহ: zoom=জোর, pan=তালিকা, pop=নতুন বিষয়; এলোমেলো নাড়াচাড়া নয়।
 8. Scene সময় voice-এর সাথে মিলবে: start/end-এ ফাঁক নয়, মোট সময় target-এর মধ্যে।
 9. Style AI নিজে বাছে (৭২টা থেকে), তাহসানকে বাছতে হবে না।
+10. Design v14: ১০টা template (dark-neon/clean-light/gradient-bold/news-red/documentary-warm/cartoon-bright/minimal-white/purple-tech/teal-fresh/sunset-promo) থেকে scene type অনুযায়ী app নিজে বাছে (warning=news-red, cta=sunset/cartoon, documentary=warm, news=red, tutorial=purple/clean); পরপর একই template নয়।
+11. Icon v14: ৪৫টা vector icon-এর library থেকে voice_line-এর keyword অনুযায়ী auto-detect (টাকা=money, ভয়েস=mic, সতর্ক=warning, ডাউনলোড=download...); পরপর একই icon/layout নয়, layout-এ chart/phone/text বৈচিত্র্য।
 
 ## ধাপ
 1. Voice_line থেকে বিষয় detect করো
@@ -32,12 +34,7 @@
 - [ ] subtitle=voice_line?
 - [ ] পরপর একই visual নয়?
 - [ ] start/end ফাঁকহীন?
+- [ ] পরপর একই template নয়?
+- [ ] warning-এ সৎ limit আছে?
 
 **ব্যর্থ হলে:** Sync ভাঙলে auto-repair (icon/layout বদল); তবু না মিললে scene আবার সাজাও।
-
-10. Design v14: ১০টা template থেকে scene type অনুযায়ী app নিজে বাছে
-    (warning=news-red, cta=sunset-promo/cartoon-bright,
-    documentary=documentary-warm, news=news-red,
-    tutorial=purple-tech/clean-light); পরপর একই template নয়।
-11. Icon v14: ৪৫টা vector icon, voice_line-এর keyword অনুযায়ী
-    auto-detect; পরপর একই icon/layout নয় (chart/phone/text বৈচিত্র্য)।

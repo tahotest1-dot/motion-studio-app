@@ -15,7 +15,7 @@
 3. ৯০+ হলে pass; ৮৫-৮৯ হলে auto-repair করে আবার score; ৮৫-এর নিচে queue-তে যাবে না, আগে ঠিক করো।
 4. কঠিন gate (একটা ভাঙলেই আটকাবে): hook প্রথমে, CTA শেষে, warning আছে, subtitle=voice, Final OK ছাড়া publish নয়, বানানো দাবি নয়।
 5. Repair মানে দুর্বল অংশ ঠিক করা, পুরো ফেলে দেওয়া নয়; repair-এর পর আবার পুরো gate।
-6. Score-এর ভাঙন project-এ লেখা থাকবে — কোন stage কত পেল, কেন কাটল।
+6. Score-এর ভাঙন project-এ লেখা থাকবে — কোন stage কত পেল, কেন কাটল। যে stage-এর প্রমাণ নেই (research/packaging/voice score দেওয়া হয়নি) সেটা unknown — default নম্বর বসিয়ে score বাড়ানো যাবে না, unknown থাকলে pass নয়। Audio script আর voice আলাদা প্রমাণে গুনতে হবে, এক score দুবার নয়।
 7. Template fallback draft হলেও gate চলবে; fallback বলে ছাড় নেই, তবে সৎভাবে 'fallback' লেখা থাকবে।
 8. সপ্তাহে একবার ব্যর্থ check গুলো দেখে instruction বদলাও — একই ভুল বারবার হলে নিয়মই ঠিক করো।
 

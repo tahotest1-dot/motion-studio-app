@@ -102,7 +102,7 @@
 4. তাহসান voiceover শিল্পী নয় — sample থেকে শুধু গলার রং; উচ্চারণ/emotion direction শেখায়, তার ভুল কপি করা যাবে না।
 5. Emotion বৈচিত্র্য: hook=উৎসাহী, step=বন্ধুসুলভ, বিস্ময়=অবাক, warning=সিরিয়াস, CTA=হাসিখুশি; একঘেয়ে হলে auto-repair।
 6. Chunk: ১-২ বাক্য করে ভাগ; লম্বা একটানা লেখা clone-এ পাঠানো যাবে না (মান পড়ে যায়)।
-7. প্রতি chunk-এ কোন route চলল (clone/Gemini/Google) generation sheet-এ সৎভাবে লেখা থাকবে।
+7. কোন route চলল (clone/Gemini, বা তাহসান বাছলে Google) generation sheet-এ সৎভাবে লেখা থাকবে; quota ব্যর্থ হলে কোন route-এ আটকাল তাও লেখা থাকবে।
 8. বিরতি চিহ্ন: কমা=ছোট বিরতি, দাঁড়ি=বড় বিরতি; জোরের শব্দ আলাদা চিহ্নিত।
 9. শ্বাসের জায়গা রাখো: ১২ শব্দের বেশি একটানা বাক্য নয়।
 
@@ -122,18 +122,18 @@
 
 ## ধাপ 4: Voice — স্পষ্ট, জোরে, সঠিক উচ্চারণ
 
-**লক্ষ্য:** শুনলেই বোঝা যায়, জোরে স্পষ্ট, emotionসহ — clone হলে তাহসানের গলা, না হলে সৎ fallback।
+**লক্ষ্য:** শুনলেই বোঝা যায়, জোরে স্পষ্ট, emotionসহ — নির্দিষ্ট voice-ই চলবে; quota শেষ হলে থামবে/queue-তে অপেক্ষা, robotic voice দিয়ে finished video নয়।
 
-**কোথায় রাখা ও কোথায় প্রয়োগ হয়:** Backend: instructions.py + instructions/voice.md + VOICE-CHECKLIST.md। প্রয়োগ: build_project_audio route ক্রমে (clone→Gemini→Google→guide), clone status সৎ বার্তায়, Settings-এর clone sample অংশে।
+**কোথায় রাখা ও কোথায় প্রয়োগ হয়:** Backend: instructions.py + instructions/voice.md + VOICE-CHECKLIST.md। প্রয়োগ: build_project_audio-এর নির্দিষ্ট voice gate-এ (clone engine থাকলে clone, না হলে নির্দিষ্ট Gemini TTS; Google free শুধু তাহসান Settings-এ বাছলে, guide tone শুধু test-এর জন্য), clone status সৎ বার্তায়, Settings-এর clone sample অংশে।
 
 **Input:** director script+generation sheet; clone sample/reference (থাকলে); clone engine hook (যুক্ত থাকলে)
 **Output:** voice audio (scene syncসহ); কোন scene-এ কোন route চলল তার রেকর্ড
 
 ### নিয়মগুলো
-1. Route ক্রম: clone → Gemini TTS (directionসহ) → Google free Bangla → guide tone; একটা ব্যর্থ হলে নীরবে পরেরটা।
-2. Clone সততা: sample থাকলেই clone চালু নয় — engine যুক্ত+test না হলে status-এ পরিষ্কার 'এখন Gemini/Google, তোমার গলা নয়'।
+1. নির্দিষ্ট voice gate (v15): clone engine যুক্ত থাকলে clone, না হলে নির্দিষ্ট Gemini TTS (directionসহ, পুরো script এক request-এ যতটা পারো)। Quota/route ব্যর্থ হলে থামো ও queue-তে অপেক্ষা করো — নীরবে Google robotic voice বা guide tone দিয়ে finished video বানানো নিষেধ। Google free শুধু তাহসান নিজে Settings-এ বাছলে, guide tone শুধু test-এর জন্য।
+2. Clone সততা: sample থাকলেই clone চালু নয় — engine যুক্ত+test না হলে status-এ পরিষ্কার 'এখন Gemini voice, তোমার গলা নয়'।
 3. Clone চললে hook+CTA আগে (সবচেয়ে গুরুত্বপূর্ণ), full profile থাকলে সব scene।
-4. একটা বড় ২-৩ মিনিটের sample-ই যথেষ্ট: বিরতি দেখে ৮ emotion/style segment auto-split, noise gate, loudness সমান।
+4. একটা বড় ২-৩ মিনিটের sample: বিরতি/দৈর্ঘ্য দেখে emotion/style segment auto-split — অংশ কম পেলে কম slot-ই সৎভাবে দেখাবে, জোর করে ৮ ভাগ নয়; noise gate, loudness সমান।
 5. Sample-এর পেছনের শব্দ output-এ আসা যাবে না; নীরবতা ছাঁটা+fade বাধ্যতামূলক।
 6. আওয়াজ জোরে ও সমান (loud-normalize), clip নয়, ভেজা/দুর্বল নয়।
 7. Music voice-এর নিচে (ducking); voice ঢাকা পড়লে music কমাও।
@@ -141,8 +141,8 @@
 9. Word-by-word timing দাবি করা যাবে না যতক্ষণ প্রমাণ নেই; scene/chunk timing-ই সৎ হিসাব, lip-sync approximate।
 
 ### কাজের ধাপ
-1. Generation sheet ধরে chunk বানাও
-2. Route fallback নীরবে চালাও
+1. Generation sheet ধরে পুরো script এক request-এ voice বানাও (লম্বা হলে সবচেয়ে কম group)
+2. Quota/route ব্যর্থ হলে থামো, queue-তে অপেক্ষা ও সৎ status দাও
 3. Loudness সমান করো
 4. Music duck করে mix করো
 5. শুনে যাচাই: অস্পষ্ট chunk আবার বানাও
@@ -153,7 +153,7 @@
 - route রেকর্ড সৎ?
 - clone দাবি প্রমাণসহ?
 
-**ব্যর্থ হলে:** Voice না হলে guide tone+সৎ note দিয়ে draft এগোবে; ভুয়া 'clone হয়েছে' বলা যাবে না।
+**ব্যর্থ হলে:** Voice না হলে video থামবে/queue-তে অপেক্ষা করবে সৎ কারণসহ — robotic/guide voice দিয়ে finished video নয়, ভুয়া 'clone হয়েছে' বলা যাবে না।
 
 ## ধাপ 5: Scene/Icon Sync — মুখে যা, স্ক্রিনে তাই
 
@@ -201,7 +201,7 @@
 ### নিয়মগুলো
 1. Trigger যত খুশি যোগ/বদল/মুছা যাবে; প্রতিটা time-এ আলাদা auto বিষয়, repeat নয়।
 2. বিষয় খালি থাকলে trending research stage নিজে বাছবে — তাহসানকে idea দিতে হবে না।
-3. AI limit শেষ হলে rotation-এ পরের AI; সব ব্যর্থ হলে template draft+retry queue — কাজ থামবে না, error দেখিয়ে আটকাবে না।
+3. Script AI limit শেষ হলে rotation-এ পরের AI; সব ব্যর্থ হলে template draft+retry queue। কিন্তু voice quota শেষ হলে নির্দিষ্ট voice বদলানো যাবে না — video queue-তে অপেক্ষা করবে, robotic voice দিয়ে শেষ করা যাবে না।
 4. তৈরি ভিডিও queue-তে যাবে; তাহসানের Final OK ছাড়া publish নয়।
 5. একবার batch approve = সব ভিডিও serial slot-এ; ঘুমিয়ে থাকলেও সময়মতো একটা করে এগোবে।
 6. YouTube/Facebook যুক্ত না থাকলে item ready হয়ে অপেক্ষা করবে — ভুয়া publish কখনো নয়; যুক্ত হলেই একই queue থেকে যাবে, আবার approve লাগবে না।
@@ -273,7 +273,7 @@
 3. ৯০+ হলে pass; ৮৫-৮৯ হলে auto-repair করে আবার score; ৮৫-এর নিচে queue-তে যাবে না, আগে ঠিক করো।
 4. কঠিন gate (একটা ভাঙলেই আটকাবে): hook প্রথমে, CTA শেষে, warning আছে, subtitle=voice, Final OK ছাড়া publish নয়, বানানো দাবি নয়।
 5. Repair মানে দুর্বল অংশ ঠিক করা, পুরো ফেলে দেওয়া নয়; repair-এর পর আবার পুরো gate।
-6. Score-এর ভাঙন project-এ লেখা থাকবে — কোন stage কত পেল, কেন কাটল।
+6. Score-এর ভাঙন project-এ লেখা থাকবে — কোন stage কত পেল, কেন কাটল। যে stage-এর প্রমাণ নেই (research/packaging/voice score দেওয়া হয়নি) সেটা unknown — default নম্বর বসিয়ে score বাড়ানো যাবে না, unknown থাকলে pass নয়। Audio script আর voice আলাদা প্রমাণে গুনতে হবে, এক score দুবার নয় (direction score = audio script, voice score শুধু আসল voice তৈরি হওয়ার পর)।
 7. Template fallback draft হলেও gate চলবে; fallback বলে ছাড় নেই, তবে সৎভাবে 'fallback' লেখা থাকবে।
 8. সপ্তাহে একবার ব্যর্থ check গুলো দেখে instruction বদলাও — একই ভুল বারবার হলে নিয়মই ঠিক করো।
 
@@ -290,7 +290,7 @@
 **ব্যর্থ হলে:** Gate না পার হলে ভিডিও queue-তে অপেক্ষা+কারণ লেখা; জোর করে publish নয়।
 
 ---
-মোট 8 ধাপ, 78টা নিয়ম।
+মোট 8 ধাপ, 81টা নিয়ম।
 এছাড়া আগের Strict Rules (HOOK, গঠন, rehook, শব্দসীমা, সততা, visual, auto idea,
 publish gate, quality gate, voice direction, clone সততা) RULES তালিকায় আছে এবং
 Settings-এর নিয়ম অংশে দেখা যায়; assistant-কে 'নিয়ম দেখাও' বললে শোনায়।

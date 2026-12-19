@@ -53,6 +53,7 @@ def main():
     # --- server ---
     data = tmp / "store.json"
     env = {**os.environ, "PORT": PORT, "MOTION_DATA": str(data),
+           "MOTION_VOICE_DIR": str(tmp / "voice"),
            "MOTION_ALLOW_GUIDE_VOICE": "1"}  # v15: test-only, আসল app-এ guide voice gate-এ আটকায়
     for k in ("GEMINI_API_KEY","GROQ_API_KEY","OPENROUTER_API_KEY","ZAI_API_KEY",
               "CLOUDFLARE_API_TOKEN","CLOUDFLARE_ACCOUNT_ID"):
@@ -86,13 +87,18 @@ def main():
             dims[size] = (ee["width"], ee["height"])
         check("সব size export ঠিক", dims == {"9:16": (1080,1920), "16:9": (1920,1080),
               "1:1": (1080,1080), "4:5": (1080,1350)}, str(dims))
-        # AI auto style: manual দিলেও AI নিজে বাছে
+        # manual style দিলে সেটাই মানা হয় (v17); auto দিলে AI বাছে
         _, pa = call("/api/projects", "POST", {"topic": "ঈদ অফার ৫০% ছাড়",
             "kind": "motion", "video_type": "advertising", "emotion": "উৎসাহী",
             "style": "chalkboard"})
-        cat = next(x["category"] for x in boot["styles"] if x["id"] == pa["style"])
-        check("AI নিজে style বাছে (manual উপেক্ষা)", cat == "Promo" and pa["style"] != "chalkboard"
-              and "AI বেছেছে" in pa.get("style_reason", ""), pa["style"])
+        check("manual style মানা হয়", pa["style"] == "chalkboard"
+              and "বাছা style" in pa.get("style_reason", ""), pa["style"])
+        _, pa2 = call("/api/projects", "POST", {"topic": "ঈদ অফার ৫০% ছাড়",
+            "kind": "motion", "video_type": "advertising", "emotion": "উৎসাহী",
+            "style": "auto"})
+        cat = next(x["category"] for x in boot["styles"] if x["id"] == pa2["style"])
+        check("auto style AI নিজে বাছে", cat == "Promo"
+              and "AI বেছেছে" in pa2.get("style_reason", ""), pa2["style"])
         _, pb = call("/api/projects", "POST", {"topic": "বন্ধুর গল্প", "kind": "cartoon",
             "video_type": "story", "emotion": "বন্ধুসুলভ"})
         catb = next(x["category"] for x in boot["styles"] if x["id"] == pb["style"])
@@ -121,10 +127,13 @@ def main():
                       urllib.request.quote("পুরো খোলা"), raw=True)
         _, man = call("/manifest.json")
         _, icon = call("/static/icon-512.png", raw=True)
-        _, sw = call("/static/sw.js", raw=True)
+        _, sw = call("/sw.js", raw=True)
         check("character SVG + PWA icon/manifest/sw",
-              b"<svg" in svg and len(man["icons"]) == 2 and icon[:4] == b"\x89PNG"
-              and b"serviceWorker" not in sw and b"CACHE" in sw)
+              b"<svg" in svg and len(man["icons"]) >= 2
+              and man.get("scope") == "/" and man.get("display") == "standalone"
+              and icon[:4] == b"\x89PNG"
+              and b"serviceWorker" not in sw and b"motion-studio" in sw
+              and b"/api/" in sw)
         # storage backup/export
         code, bk = call("/api/store/backup", "POST", {})
         _, store = call("/api/store/export")
@@ -150,8 +159,7 @@ def main():
             out.parent.mkdir(exist_ok=True); out.write_bytes(mp4)
     finally:
         srv.terminate()
-        slot = BASE / "data" / "voice-samples" / "slot-0.wav"
-        if slot.exists(): slot.unlink()  # test sample আসল clone sample নয়, মুছে ফেলা
+        # test sample tmp voice dir-এই ছিল, আসল clone sample ছোঁয়া হয়নি
     # persistence: server আবার চালালে project/trigger/queue টিকে থাকে
     srv = subprocess.Popen([sys.executable, str(BASE / "server.py")], env=env,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
