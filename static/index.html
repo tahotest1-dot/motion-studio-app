@@ -195,6 +195,13 @@
   <label class="speak-row"><input type="checkbox" id="convToggle" checked> উত্তর শেষে আবার শুনবে</label>
   <label>আওয়াজ (volume)</label>
   <input type="range" id="voiceVolume" min="30" max="100" value="100">
+  <label>ভিডিওর নির্দিষ্ট voice (quota শেষে চুপচাপ বদলাবে না)</label>
+  <select id="fixedVoice">
+    <option value="gemini">Gemini TTS — Google AI Studio (মূল)</option>
+    <option value="clone">আমার clone voice</option>
+    <option value="google-free">Google free TTS (নিজে বাছলে তবেই)</option>
+  </select>
+  <p class="muted">Gemini quota শেষ হলে video থামবে ও কারণ জানাবে — robotic voice দিয়ে চুপচাপ video হবে না।</p>
   <label>বলার গতি</label>
   <input type="range" id="voiceRate" min="80" max="120" value="100">
   <div class="row btns">

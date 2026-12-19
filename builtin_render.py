@@ -1,17 +1,30 @@
-"""Built-in MP4 renderer (Pillow + ffmpeg). Remotion না থাকলেও live server-এ
-video render হয় — এটাই আগে ভাঙা ছিল: Render-এ remotion-template/node নেই বলে
-queue-render সবসময় ব্যর্থ হতো। ffmpeg: system-এরটা, না হলে imageio-ffmpeg-এর
-bundled binary (requirements.txt)।"""
-import math, shutil, subprocess
+"""Built-in MP4 renderer (Pillow + ffmpeg) — v14 international motion edition।
+
+App নিজে automatically চালায় (হাতে বানানো video নয়):
+- ১০টা template/colour system (motion_design.py): dark neon, clean light,
+  gradient bold, news red, documentary warm, cartoon bright, minimal white,
+  purple tech, teal fresh, sunset promo — scene/script type অনুযায়ী app
+  নিজে বাছে, পরপর একই template নয়; প্রতি template-এর নিজের background
+  pattern (orbs/grid/diagonal/dots/waves/rings/stripes/confetti/minimal/news)
+- ৪৪টা code-এ আঁকা vector icon (emoji font-এর ওপর নির্ভর নয়, live/local
+  একই দেখায়), keyword অনুযায়ী voice_line থেকে auto-detect (server sync)
+- kinetic typography: শব্দ একে একে pop/slide (overshoot easing), শেষ শব্দ
+  highlight + draw-on underline, তারপর ধীর zoom
+- icon badge pop/float/pulse/sway; layout বৈচিত্র্য (text/chart/phone/icon)
+- subtitle karaoke: চলতি শব্দ highlight+বড়, voice sync ভাব
+- scene transition slide/fade/zoom ঘুরিয়ে, 24fps মসৃণ
+- নিচে dot indicator নেই, page/scene সংখ্যাও নেই; শুধু সরু progress bar
+
+ffmpeg: system-এরটা, না হলে imageio-ffmpeg-এর bundled binary।"""
+import math, random, shutil, subprocess, sys
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
+if str(BASE) not in sys.path:
+    sys.path.insert(0, str(BASE))
+import motion_design as md
+
 SIZES = {"9:16": (540, 960), "16:9": (960, 540), "1:1": (720, 720), "4:5": (720, 900)}
-PALETTES = [((13, 17, 45), (88, 28, 135), (250, 204, 21)),
-            ((4, 47, 46), (13, 148, 136), (251, 191, 36)),
-            ((69, 10, 10), (185, 28, 28), (253, 224, 71)),
-            ((12, 30, 64), (37, 99, 235), (52, 211, 153)),
-            ((40, 7, 60), (147, 51, 234), (244, 114, 182))]
 
 
 def _ffmpeg():
@@ -81,64 +94,797 @@ def _wrap(draw, text, font, max_w):
     return lines
 
 
-def _scene_frame(scene, idx, total, size_key, t_in, dur, elapsed, total_dur):
+# ---------- v15 typography gate: raqm shaping + overflow auto-shrink ----------
+def raqm_available():
+    """libraqm থাকলে যুক্তাক্ষর/মাত্রা shaping ঠিক হয়। না থাকলে সৎভাবে
+    False — তখন shaping নিখুঁত দাবি করা যাবে না।"""
+    try:
+        from PIL import features
+        return bool(features.check("raqm"))
+    except Exception:
+        return False
+
+def shaping_check(texts=("ক্ষত্রিয়", "স্ত্রী", "কৃষ্ণ", "বাংলাদেশ", "যুক্তাক্ষর")):
+    """যুক্তাক্ষর shaped কিনা মাপো: shaped প্রস্থ অংশগুলোর যোগফলের চেয়ে
+    কম হওয়ার কথা (ligature)। raqm না থাকলে pass=False, কারণসহ।"""
     from PIL import Image, ImageDraw
-    W, H = SIZES.get(size_key, (540, 960))
-    bg, accent, hl = PALETTES[idx % len(PALETTES)]
-    img = Image.new("RGB", (W, H), bg)
+    d = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+    font = _font(48)
+    details = {}
+    for t in texts:
+        whole = _text_w(d, t, font)
+        parts = sum(_text_w(d, ch, font) for ch in t)
+        details[t] = {"shaped_w": round(whole, 1), "parts_w": round(parts, 1),
+                      "ligature": whole < parts}
+    ok = raqm_available() and all(v["ligature"] for v in details.values())
+    return {"pass": ok, "raqm": raqm_available(), "details": details,
+            "note": ("raqm shaping চালু, যুক্তাক্ষর ligature হচ্ছে" if ok else
+                     "raqm নেই/ shaping প্রমাণ হয়নি — typography নিখুঁত দাবি নয়")}
+
+def fit_text(draw, text, base_size, max_w, max_lines, bold=True, min_size=15):
+    """লেখা box-এ না ধরলে font ছোট করে wrap করো; শব্দ কখনো কাটা নয়।
+    ফেরত: (font, lines, overflow) — overflow True মানে min size-এও
+    max_lines ছাড়িয়েছে (তখন সব line-ই আঁকা হবে, হারাবে না)।"""
+    size = int(base_size)
+    while True:
+        font = _font(size, bold=bold)
+        lines = _wrap(draw, text, font, max_w)
+        widest = max((_text_w(draw, ln, font) for ln in lines), default=0)
+        if (len(lines) <= max_lines and widest <= max_w) or size <= min_size:
+            return font, lines, not (len(lines) <= max_lines and widest <= max_w)
+        size = max(min_size, int(size * 0.88))
+
+def word_timings(text, duration, speech_seconds=None):
+    """শব্দভিত্তিক caption timing: প্রতি শব্দের ওজন = অক্ষর সংখ্যা +
+    বিরতি চিহ্নের pause; মোট speech সময়ে ভাগ। speech_seconds আসল
+    voice-এর মাপা দৈর্ঘ্য হলে সেটাই সীমানা (scene-এর বাকি সময় বিরতি)।
+    সৎ সীমা: এটা forced alignment নয় — Gemini TTS word timestamp দেয়
+    না, free STT/alignment এই app-এ নেই; তবে আগের সমান-ভাগ অনুমানের
+    চেয়ে আসল voice দৈর্ঘ্য + শব্দের ওজন মেনে চলে।"""
+    words = str(text or "").split()
+    if not words:
+        return []
+    dur = max(0.1, float(duration))
+    speech = dur if speech_seconds is None else max(0.1, min(dur, float(speech_seconds)))
+    weights = []
+    for w in words:
+        base = max(1.0, len(w.strip("।,.!?;:")))
+        pause = 2.2 if w.endswith(("।", ".", "!", "?")) else 1.2 if w.endswith((",", ";", ":")) else 0.0
+        weights.append(base + pause)
+    total = sum(weights) or 1.0
+    out, t = [], 0.0
+    for w, wt in zip(words, weights):
+        span = speech * wt / total
+        out.append({"word": w, "start": round(t, 3), "end": round(t + span, 3)})
+        t += span
+    out[-1]["end"] = round(speech, 3)
+    return out
+
+def spoken_count(timings, t_in):
+    """t_in মুহূর্তে কয়টা শব্দ বলা হয়ে গেছে (চলতি শব্দসহ)।"""
+    n = 0
+    for wt in timings or []:
+        if t_in >= wt["start"]:
+            n += 1
+        else:
+            break
+    return n
+
+
+# ---------- easing ----------
+def _clamp01(v):
+    return max(0.0, min(1.0, v))
+
+def _ease_out_cubic(p):
+    p = _clamp01(p)
+    return 1 - (1 - p) ** 3
+
+def _ease_in_out(p):
+    p = _clamp01(p)
+    return p * p * (3 - 2 * p)
+
+def _ease_out_back(p, s=1.9):
+    """Pop overshoot — শব্দ/icon লাফ দিয়ে বসে।"""
+    p = _clamp01(p)
+    return 1 + (s + 1) * (p - 1) ** 3 + s * (p - 1) ** 2
+
+def _lerp(a, b, p):
+    return a + (b - a) * p
+
+def _mix(c1, c2, p):
+    return tuple(int(_lerp(c1[i], c2[i], p)) for i in range(3))
+
+
+# ---------- background: template অনুযায়ী pattern + movement ----------
+def _background(W, H, tpl, idx, elapsed):
+    from PIL import Image, ImageDraw
+    top, bot = tpl["bg_top"], tpl["bg_bottom"]
+    accent, hl = tpl["accent"], tpl["highlight"]
+    light = tpl["light"]
+    img = Image.new("RGB", (W, H), top)
     d = ImageDraw.Draw(img, "RGBA")
-    # gradient-ish bands + moving glow circle (movement)
-    for y in range(0, H, 4):
-        f = y / H
-        d.line([(0, y), (W, y)], fill=tuple(int(bg[i] + (accent[i] - bg[i]) * f * 0.55) for i in range(3)))
-    prog = min(1.0, t_in / max(dur, 0.1))
-    cx = int(W * (0.2 + 0.6 * prog)); cy = int(H * 0.22 + 30 * math.sin(prog * 6.28))
-    r = int(W * 0.34)
-    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=accent + (70,))
-    # pop-in scale for title block
-    pop = min(1.0, t_in / 0.35); pop = 1 - (1 - pop) ** 3
-    margin = int(W * 0.08)
-    kicker = str(scene.get("kicker") or f"ধাপ {idx+1}")
-    kf = _font(max(20, W // 22))
-    d.rounded_rectangle([margin, int(H * 0.10), margin + _text_w(d, kicker, kf) + 36,
-                         int(H * 0.10) + kf.size + 22], radius=18, fill=hl)
-    _draw_text(d, (margin + 18, int(H * 0.10) + 8), kicker, kf, (20, 20, 20))
-    title = str(scene.get("title") or "")
-    tf = _font(int(W * 0.085 * (0.7 + 0.3 * pop)))
-    lines = _wrap(d, title, tf, W - 2 * margin)[:4]
-    y = int(H * 0.30)
-    for ln in lines:
-        _draw_text(d, (margin, y), ln, tf, (255, 255, 255),
-                   stroke_width=2, stroke_fill=(0, 0, 0))
-        y += int(tf.size * 1.25)
-    sub = str(scene.get("sub") or "")
-    if sub:
-        sf = _font(max(20, W // 24), bold=False)
-        y += 14
-        for ln in _wrap(d, sub, sf, W - 2 * margin)[:3]:
-            _draw_text(d, (margin, y), ln, sf, (226, 232, 240)); y += int(sf.size * 1.3)
-    # subtitle bar (voice_line) — bottom, synced
-    line = str(scene.get("subtitle") or scene.get("voice_line") or "")
-    if line:
-        bf = _font(max(21, W // 23))
-        blines = _wrap(d, line, bf, W - 2 * margin - 24)[:3]
-        bh = len(blines) * int(bf.size * 1.3) + 28
-        by = H - bh - int(H * 0.07)
-        d.rounded_rectangle([margin, by, W - margin, by + bh], radius=16, fill=(0, 0, 0, 190))
-        yy = by + 14
-        for ln in blines:
-            _draw_text(d, ((W - _text_w(d, ln, bf)) / 2, yy), ln, bf, (255, 255, 120))
-            yy += int(bf.size * 1.3)
-    # scene dots + progress bar
-    for i in range(total):
-        x = W / 2 + (i - (total - 1) / 2) * 22
-        d.ellipse([x - 6, H - 34, x + 6, H - 22], fill=hl if i == idx else (255, 255, 255, 110))
-    d.rectangle([0, H - 8, W, H], fill=(255, 255, 255, 60))
-    d.rectangle([0, H - 8, int(W * min(1, elapsed / max(total_dur, 0.1))), H], fill=hl)
+    # animated vertical gradient (wave দিয়ে ধীরে নড়ে)
+    for y in range(0, H, 3):
+        f = y / H + 0.05 * math.sin(elapsed * 0.7 + y / H * 3.1)
+        d.line([(0, y), (W, y)], fill=_mix(top, bot, _clamp01(f)))
+    pat = tpl["pattern"]
+    ink_a = 46 if light else 60
+    if pat == "orbs":
+        for k, (fx, fy, fr, sp, col) in enumerate((
+                (0.78, 0.16, 0.42, 0.45, accent), (0.12, 0.78, 0.36, -0.32, hl))):
+            cx = W * fx + W * 0.10 * math.sin(elapsed * sp + k * 2.1)
+            cy = H * fy + H * 0.05 * math.cos(elapsed * sp * 1.3 + k)
+            r = W * fr * (1 + 0.08 * math.sin(elapsed * 1.1 + k * 3))
+            for rr, alpha in ((r, 26), (r * 0.66, 34), (r * 0.4, 44)):
+                d.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], fill=col + (alpha,))
+    elif pat == "grid":
+        step = int(W / 9)
+        off = int((elapsed * 14) % step)
+        for x in range(-step + off, W + step, step):
+            d.line([(x, 0), (x - int(H * 0.18), H)], fill=accent + (34,), width=2)
+        for y in range(0, H, step):
+            d.line([(0, y), (W, y)], fill=accent + (22,), width=2)
+        cx, cy = W * 0.82, H * 0.14
+        r = W * 0.30 * (1 + 0.07 * math.sin(elapsed * 1.2))
+        d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=hl + (30,))
+    elif pat == "diagonal":
+        off = int((elapsed * 46) % (W * 0.34))
+        for k in range(-3, 7):
+            x = k * W * 0.34 + off
+            d.polygon([(x, 0), (x + W * 0.13, 0), (x - W * 0.22, H),
+                       (x - W * 0.35, H)], fill=(255, 255, 255, 20))
+    elif pat == "dots":
+        step = int(W / 8)
+        for gy in range(step, H, step):
+            for gx in range(step // 2, W, step):
+                ph = 0.5 + 0.5 * math.sin(elapsed * 1.6 + (gx + gy) / 90.0)
+                r = 3 + 3.5 * ph
+                d.ellipse([gx - r, gy - r, gx + r, gy + r], fill=accent + (ink_a,))
+    elif pat == "waves":
+        for k in range(4):
+            base_y = H * (0.16 + k * 0.22)
+            pts = [(x, base_y + 16 * math.sin(elapsed * 0.9 + x / 70.0 + k * 1.4))
+                   for x in range(0, W + 24, 24)]
+            d.line(pts, fill=accent + (52 - k * 8,), width=3)
+    elif pat == "rings":
+        cx, cy = W * 0.86, H * 0.12
+        for k in range(5):
+            r = W * (0.10 + k * 0.11) + 6 * math.sin(elapsed * 1.3 + k)
+            d.ellipse([cx - r, cy - r, cx + r, cy + r],
+                      outline=accent + (70 - k * 11,), width=3)
+        cx, cy = W * 0.08, H * 0.86
+        for k in range(4):
+            r = W * (0.08 + k * 0.10) + 5 * math.cos(elapsed * 1.1 + k)
+            d.ellipse([cx - r, cy - r, cx + r, cy + r],
+                      outline=hl + (60 - k * 10,), width=3)
+    elif pat == "stripes":
+        off = int((elapsed * 30) % (W * 0.22))
+        for k in range(-2, 8):
+            x = k * W * 0.22 + off
+            d.polygon([(x, H), (x + W * 0.09, H), (x + W * 0.30, 0),
+                       (x + W * 0.21, 0)], fill=(255, 255, 255, 16))
+        r = W * 0.34
+        cx, cy = W * 0.5, H * 1.02
+        d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=hl + (36,))
+    elif pat == "confetti":
+        rng = random.Random(700 + idx)
+        cols = [accent, hl, (255, 255, 255), (244, 114, 182)]
+        for n in range(34):
+            px = rng.random() * W
+            speed = 22 + rng.random() * 42
+            py = (rng.random() * H + elapsed * speed) % (H + 30) - 15
+            sz = 5 + rng.random() * 8
+            rot = elapsed * (1 + rng.random()) + n
+            dx, dy = sz * math.cos(rot), sz * math.sin(rot)
+            d.line([(px - dx, py - dy), (px + dx, py + dy)],
+                   fill=cols[n % len(cols)] + (130,), width=4)
+    elif pat == "news":
+        # উপরে breaking band + ধীরে চলা slash
+        d.rectangle([0, 0, W, int(H * 0.035)], fill=accent + (255,))
+        off = int((elapsed * 60) % (W * 0.5))
+        for k in range(-2, 5):
+            x = k * W * 0.5 + off
+            d.polygon([(x, 0), (x + W * 0.06, 0), (x - W * 0.30, H),
+                       (x - W * 0.36, H)], fill=(255, 255, 255, 13))
+    elif pat == "minimal":
+        cx = W * 0.88 + 10 * math.sin(elapsed * 0.5)
+        cy = H * 0.10 + 8 * math.cos(elapsed * 0.6)
+        r = W * 0.26
+        d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=accent + (36,), width=2)
+        d.ellipse([cx - r * 0.6, cy - r * 0.6, cx + r * 0.6, cy + r * 0.6],
+                  outline=accent + (26,), width=2)
+    # rising particles (সব template-এ হালকা জীবন্ত ভাব; light-এ accent রঙে)
+    rng = random.Random(1000 + idx)
+    pcol = accent if light else (255, 255, 255)
+    for _ in range(20):
+        px = rng.random() * W
+        speed = 13 + rng.random() * 28
+        py = H - ((rng.random() * H + elapsed * speed) % (H + 40))
+        pr = 1.4 + rng.random() * 3.0
+        tw = 0.45 + 0.55 * abs(math.sin(elapsed * (1 + rng.random()) + px))
+        d.ellipse([px - pr, py - pr, px + pr, py + pr],
+                  fill=pcol + (int((70 if light else 90) * tw),))
+    # diagonal shine sweep — প্রতি ~3.5s একবার
+    sweep = (elapsed % 3.5) / 3.5
+    if sweep < 0.32:
+        sx = _lerp(-W * 0.5, W * 1.5, sweep / 0.32)
+        d.polygon([(sx, 0), (sx + W * 0.22, 0), (sx - W * 0.1, H),
+                   (sx - W * 0.32, H)], fill=(255, 255, 255, 12 if light else 16))
+    # vignette (নিচে — subtitle পড়া যায়; light template-এ হালকা)
+    vmax = 46 if light else 118
+    for y in range(int(H * 0.72), H, 3):
+        a = int(vmax * (y - H * 0.72) / (H * 0.28))
+        d.line([(0, y), (W, y)], fill=(0, 0, 0, a))
     return img
 
 
-def render_mp4(project, audio_file, out_mp4, fps=12):
+def _rr(d, box, radius, **kw):
+    """rounded_rectangle — ছোট আকারে radius clamp (pop-in-এর শুরুতে crash নয়)।"""
+    x0, y0, x1, y1 = box
+    radius = max(0, min(int(radius), int((min(x1 - x0, y1 - y0) - 2) // 2)))
+    if radius <= 0:
+        d.rectangle(box, **kw)
+    else:
+        d.rounded_rectangle(box, radius=radius, **kw)
+
+
+# ---------- ৪৫টা vector icon ----------
+def _draw_icon(d, icon, cx, cy, r, ink, accent, badge_bg):
+    """Badge-এর ভিতরে code-আঁকা icon। ink=প্রধান, accent=দ্বিতীয় রঙ।"""
+    s = r * 0.62
+    w = max(4, int(r * 0.15))          # মোটা রেখা
+    w2 = max(3, int(r * 0.10))         # সরু রেখা
+    if icon == "bolt":
+        d.polygon([(cx + s * 0.25, cy - s), (cx - s * 0.55, cy + s * 0.15),
+                   (cx - s * 0.05, cy + s * 0.15), (cx - s * 0.25, cy + s),
+                   (cx + s * 0.55, cy - s * 0.15), (cx + s * 0.05, cy - s * 0.15)], fill=ink)
+    elif icon == "star":
+        pts = []
+        for i in range(10):
+            ang = -math.pi / 2 + i * math.pi / 5
+            rr = s if i % 2 == 0 else s * 0.45
+            pts.append((cx + rr * math.cos(ang), cy + rr * math.sin(ang)))
+        d.polygon(pts, fill=ink)
+    elif icon == "heart":
+        d.ellipse([cx - s * 0.85, cy - s * 0.75, cx, cy + s * 0.1], fill=ink)
+        d.ellipse([cx, cy - s * 0.75, cx + s * 0.85, cy + s * 0.1], fill=ink)
+        d.polygon([(cx - s * 0.8, cy - s * 0.15), (cx + s * 0.8, cy - s * 0.15),
+                   (cx, cy + s)], fill=ink)
+    elif icon == "check":
+        d.line([(cx - s * 0.8, cy), (cx - s * 0.25, cy + s * 0.6),
+                (cx + s * 0.85, cy - s * 0.65)], fill=ink, width=w)
+    elif icon == "play":
+        d.polygon([(cx - s * 0.55, cy - s * 0.85), (cx - s * 0.55, cy + s * 0.85),
+                   (cx + s * 0.85, cy)], fill=ink)
+    elif icon == "bell":
+        d.pieslice([cx - s * 0.8, cy - s, cx + s * 0.8, cy + s * 0.6], 180, 360, fill=ink)
+        d.rectangle([cx - s * 0.8, cy - s * 0.2, cx + s * 0.8, cy + s * 0.55], fill=ink)
+        d.ellipse([cx - s * 0.22, cy + s * 0.6, cx + s * 0.22, cy + s * 1.0], fill=accent)
+    elif icon == "shield":
+        d.polygon([(cx, cy - s), (cx + s * 0.8, cy - s * 0.6),
+                   (cx + s * 0.8, cy + s * 0.25), (cx, cy + s),
+                   (cx - s * 0.8, cy + s * 0.25), (cx - s * 0.8, cy - s * 0.6)], fill=ink)
+        d.line([(cx - s * 0.38, cy), (cx - s * 0.1, cy + s * 0.34),
+                (cx + s * 0.42, cy - s * 0.36)], fill=badge_bg, width=w2)
+    elif icon == "gift":
+        d.rectangle([cx - s * 0.8, cy - s * 0.25, cx + s * 0.8, cy + s * 0.9], fill=ink)
+        d.rectangle([cx - s * 0.92, cy - s * 0.62, cx + s * 0.92, cy - s * 0.25], fill=ink)
+        d.rectangle([cx - s * 0.14, cy - s * 0.62, cx + s * 0.14, cy + s * 0.9], fill=accent)
+        d.ellipse([cx - s * 0.5, cy - s * 1.0, cx - s * 0.02, cy - s * 0.6], outline=ink, width=w2)
+        d.ellipse([cx + s * 0.02, cy - s * 1.0, cx + s * 0.5, cy - s * 0.6], outline=ink, width=w2)
+    elif icon == "phone":
+        _rr(d, [cx - s * 0.5, cy - s, cx + s * 0.5, cy + s],
+                            radius=int(s * 0.18), fill=ink)
+        _rr(d, [cx - s * 0.36, cy - s * 0.78, cx + s * 0.36, cy + s * 0.62],
+                            radius=int(s * 0.1), fill=accent)
+        d.ellipse([cx - s * 0.09, cy + s * 0.72, cx + s * 0.09, cy + s * 0.9], fill=badge_bg)
+    elif icon == "cart":
+        d.polygon([(cx - s * 0.9, cy - s * 0.7), (cx - s * 0.6, cy - s * 0.7),
+                   (cx - s * 0.35, cy + s * 0.45), (cx + s * 0.75, cy + s * 0.45),
+                   (cx + s * 0.95, cy - s * 0.45), (cx - s * 0.45, cy - s * 0.45)], fill=ink)
+        for wx in (-0.3, 0.62):
+            d.ellipse([cx + s * wx - s * 0.16, cy + s * 0.6,
+                       cx + s * wx + s * 0.16, cy + s * 0.92], fill=ink)
+    elif icon == "money":
+        _rr(d, [cx - s, cy - s * 0.62, cx + s, cy + s * 0.62],
+                            radius=int(s * 0.14), fill=ink)
+        d.ellipse([cx - s * 0.34, cy - s * 0.34, cx + s * 0.34, cy + s * 0.34], fill=accent)
+        d.ellipse([cx - s * 0.85, cy - s * 0.2, cx - s * 0.55, cy + s * 0.2], fill=badge_bg)
+        d.ellipse([cx + s * 0.55, cy - s * 0.2, cx + s * 0.85, cy + s * 0.2], fill=badge_bg)
+    elif icon == "chart":
+        d.line([(cx - s * 0.85, cy + s * 0.85), (cx + s * 0.9, cy + s * 0.85)], fill=ink, width=w2)
+        for i, bh in enumerate((0.45, 0.8, 1.25)):
+            x = cx - s * 0.72 + i * s * 0.55
+            d.rectangle([x, cy + s * 0.85 - s * bh, x + s * 0.36, cy + s * 0.85],
+                        fill=accent if i == 2 else ink)
+        d.line([(cx - s * 0.7, cy - s * 0.1), (cx - s * 0.15, cy - s * 0.45),
+                (cx + s * 0.55, cy - s * 0.85)], fill=ink, width=w2)
+        d.polygon([(cx + s * 0.85, cy - s * 0.95), (cx + s * 0.38, cy - s * 0.9),
+                   (cx + s * 0.72, cy - s * 0.55)], fill=ink)
+    elif icon == "clock":
+        d.ellipse([cx - s * 0.9, cy - s * 0.9, cx + s * 0.9, cy + s * 0.9],
+                  outline=ink, width=w)
+        d.line([(cx, cy), (cx, cy - s * 0.58)], fill=ink, width=w2)
+        d.line([(cx, cy), (cx + s * 0.42, cy + s * 0.2)], fill=accent, width=w2)
+        d.ellipse([cx - s * 0.1, cy - s * 0.1, cx + s * 0.1, cy + s * 0.1], fill=ink)
+    elif icon == "warning":
+        d.polygon([(cx, cy - s * 0.95), (cx + s * 0.95, cy + s * 0.8),
+                   (cx - s * 0.95, cy + s * 0.8)], fill=ink)
+        d.line([(cx, cy - s * 0.32), (cx, cy + s * 0.28)], fill=badge_bg, width=w)
+        d.ellipse([cx - s * 0.1, cy + s * 0.44, cx + s * 0.1, cy + s * 0.64], fill=badge_bg)
+    elif icon == "mic":
+        _rr(d, [cx - s * 0.34, cy - s, cx + s * 0.34, cy + s * 0.25],
+                            radius=int(s * 0.34), fill=ink)
+        d.arc([cx - s * 0.66, cy - s * 0.45, cx + s * 0.66, cy + s * 0.62],
+              0, 180, fill=ink, width=w2)
+        d.line([(cx, cy + s * 0.62), (cx, cy + s * 0.92)], fill=ink, width=w2)
+        d.line([(cx - s * 0.42, cy + s * 0.95), (cx + s * 0.42, cy + s * 0.95)],
+               fill=ink, width=w2)
+    elif icon == "camera":
+        _rr(d, [cx - s, cy - s * 0.62, cx + s, cy + s * 0.72],
+                            radius=int(s * 0.16), fill=ink)
+        d.rectangle([cx - s * 0.34, cy - s * 0.88, cx + s * 0.34, cy - s * 0.6], fill=ink)
+        d.ellipse([cx - s * 0.4, cy - s * 0.36, cx + s * 0.4, cy + s * 0.44], fill=badge_bg)
+        d.ellipse([cx - s * 0.22, cy - s * 0.18, cx + s * 0.22, cy + s * 0.26], fill=accent)
+        d.ellipse([cx + s * 0.62, cy - s * 0.44, cx + s * 0.8, cy - s * 0.26], fill=accent)
+    elif icon == "globe":
+        d.ellipse([cx - s * 0.9, cy - s * 0.9, cx + s * 0.9, cy + s * 0.9],
+                  outline=ink, width=w2)
+        d.ellipse([cx - s * 0.42, cy - s * 0.9, cx + s * 0.42, cy + s * 0.9],
+                  outline=ink, width=w2)
+        d.line([(cx - s * 0.9, cy), (cx + s * 0.9, cy)], fill=ink, width=w2)
+        d.arc([cx - s * 0.9, cy - s * 1.15, cx + s * 0.9, cy - s * 0.1], 15, 165, fill=accent, width=w2)
+        d.arc([cx - s * 0.9, cy + s * 0.1, cx + s * 0.9, cy + s * 1.15], 195, 345, fill=accent, width=w2)
+    elif icon == "lock":
+        _rr(d, [cx - s * 0.72, cy - s * 0.12, cx + s * 0.72, cy + s * 0.9],
+                            radius=int(s * 0.14), fill=ink)
+        d.arc([cx - s * 0.48, cy - s * 0.95, cx + s * 0.48, cy + s * 0.25],
+              180, 360, fill=ink, width=w)
+        d.ellipse([cx - s * 0.14, cy + s * 0.16, cx + s * 0.14, cy + s * 0.44], fill=accent)
+        d.line([(cx, cy + s * 0.4), (cx, cy + s * 0.66)], fill=accent, width=w2)
+    elif icon == "rocket":
+        d.polygon([(cx, cy - s), (cx + s * 0.42, cy - s * 0.3), (cx + s * 0.42, cy + s * 0.45),
+                   (cx - s * 0.42, cy + s * 0.45), (cx - s * 0.42, cy - s * 0.3)], fill=ink)
+        d.ellipse([cx - s * 0.2, cy - s * 0.42, cx + s * 0.2, cy - s * 0.02], fill=accent)
+        d.polygon([(cx - s * 0.42, cy + s * 0.1), (cx - s * 0.85, cy + s * 0.75),
+                   (cx - s * 0.42, cy + s * 0.6)], fill=accent)
+        d.polygon([(cx + s * 0.42, cy + s * 0.1), (cx + s * 0.85, cy + s * 0.75),
+                   (cx + s * 0.42, cy + s * 0.6)], fill=accent)
+        d.polygon([(cx - s * 0.24, cy + s * 0.55), (cx + s * 0.24, cy + s * 0.55),
+                   (cx, cy + s * 1.05)], fill=accent)
+    elif icon == "search":
+        d.ellipse([cx - s * 0.85, cy - s * 0.85, cx + s * 0.35, cy + s * 0.35],
+                  outline=ink, width=w)
+        d.line([(cx + s * 0.28, cy + s * 0.28), (cx + s * 0.85, cy + s * 0.85)],
+               fill=ink, width=w)
+    elif icon == "download":
+        d.line([(cx, cy - s * 0.9), (cx, cy + s * 0.3)], fill=ink, width=w)
+        d.polygon([(cx - s * 0.42, cy - s * 0.05), (cx + s * 0.42, cy - s * 0.05),
+                   (cx, cy + s * 0.5)], fill=ink)
+        d.line([(cx - s * 0.8, cy + s * 0.55), (cx - s * 0.8, cy + s * 0.9),
+                (cx + s * 0.8, cy + s * 0.9), (cx + s * 0.8, cy + s * 0.55)],
+               fill=accent, width=w2)
+    elif icon == "upload":
+        d.line([(cx, cy + s * 0.35), (cx, cy - s * 0.45)], fill=ink, width=w)
+        d.polygon([(cx - s * 0.42, cy - s * 0.35), (cx + s * 0.42, cy - s * 0.35),
+                   (cx, cy - s * 0.95)], fill=ink)
+        d.line([(cx - s * 0.8, cy + s * 0.55), (cx - s * 0.8, cy + s * 0.9),
+                (cx + s * 0.8, cy + s * 0.9), (cx + s * 0.8, cy + s * 0.55)],
+               fill=accent, width=w2)
+    elif icon == "settings":
+        for i in range(8):
+            ang = i * math.pi / 4
+            x1, y1 = cx + s * 0.62 * math.cos(ang), cy + s * 0.62 * math.sin(ang)
+            x2, y2 = cx + s * 0.95 * math.cos(ang), cy + s * 0.95 * math.sin(ang)
+            d.line([(x1, y1), (x2, y2)], fill=ink, width=w)
+        d.ellipse([cx - s * 0.66, cy - s * 0.66, cx + s * 0.66, cy + s * 0.66], fill=ink)
+        d.ellipse([cx - s * 0.3, cy - s * 0.3, cx + s * 0.3, cy + s * 0.3], fill=badge_bg)
+    elif icon == "user":
+        d.ellipse([cx - s * 0.38, cy - s * 0.92, cx + s * 0.38, cy - s * 0.16], fill=ink)
+        d.pieslice([cx - s * 0.85, cy - s * 0.05, cx + s * 0.85, cy + s * 1.35],
+                   180, 360, fill=accent)
+    elif icon == "message":
+        _rr(d, [cx - s * 0.95, cy - s * 0.75, cx + s * 0.95, cy + s * 0.5],
+                            radius=int(s * 0.24), fill=ink)
+        d.polygon([(cx - s * 0.45, cy + s * 0.45), (cx - s * 0.45, cy + s * 0.95),
+                   (cx + s * 0.05, cy + s * 0.45)], fill=ink)
+        for dx in (-0.45, 0.0, 0.45):
+            d.ellipse([cx + s * dx - s * 0.11, cy - s * 0.24,
+                       cx + s * dx + s * 0.11, cy - s * 0.02], fill=badge_bg)
+    elif icon == "video":
+        _rr(d, [cx - s, cy - s * 0.68, cx + s * 0.45, cy + s * 0.68],
+                            radius=int(s * 0.16), fill=ink)
+        d.polygon([(cx + s * 0.5, cy - s * 0.3), (cx + s, cy - s * 0.68),
+                   (cx + s, cy + s * 0.68), (cx + s * 0.5, cy + s * 0.3)], fill=accent)
+        d.polygon([(cx - s * 0.55, cy - s * 0.34), (cx - s * 0.55, cy + s * 0.34),
+                   (cx + s * 0.05, cy)], fill=badge_bg)
+    elif icon == "music":
+        d.line([(cx + s * 0.35, cy - s * 0.9), (cx + s * 0.35, cy + s * 0.55)], fill=ink, width=w2)
+        d.line([(cx + s * 0.85, cy - s * 0.75), (cx + s * 0.85, cy + s * 0.4)], fill=ink, width=w2)
+        d.polygon([(cx + s * 0.3, cy - s * 0.95), (cx + s * 0.9, cy - s * 0.8),
+                   (cx + s * 0.9, cy - s * 0.5), (cx + s * 0.3, cy - s * 0.65)], fill=accent)
+        d.ellipse([cx - s * 0.28, cy + s * 0.38, cx + s * 0.38, cy + s * 0.85], fill=ink)
+        d.ellipse([cx + s * 0.22, cy + s * 0.23, cx + s * 0.88, cy + s * 0.7], fill=ink)
+    elif icon == "book":
+        d.polygon([(cx, cy - s * 0.62), (cx - s * 0.85, cy - s * 0.85),
+                   (cx - s * 0.85, cy + s * 0.72), (cx, cy + s * 0.5)], fill=ink)
+        d.polygon([(cx, cy - s * 0.62), (cx + s * 0.85, cy - s * 0.85),
+                   (cx + s * 0.85, cy + s * 0.72), (cx, cy + s * 0.5)], fill=accent)
+        d.line([(cx, cy - s * 0.62), (cx, cy + s * 0.5)], fill=badge_bg, width=w2)
+    elif icon == "idea":
+        d.ellipse([cx - s * 0.58, cy - s * 0.95, cx + s * 0.58, cy + s * 0.22], fill=ink)
+        d.rectangle([cx - s * 0.28, cy + s * 0.28, cx + s * 0.28, cy + s * 0.52], fill=accent)
+        d.rectangle([cx - s * 0.2, cy + s * 0.62, cx + s * 0.2, cy + s * 0.82], fill=accent)
+        for ang in (-2.6, -1.57, -0.55, 0.5, 2.65):
+            x1 = cx + s * 0.78 * math.cos(ang); y1 = cy - s * 0.36 + s * 0.78 * math.sin(ang)
+            x2 = cx + s * 1.02 * math.cos(ang); y2 = cy - s * 0.36 + s * 1.02 * math.sin(ang)
+            d.line([(x1, y1), (x2, y2)], fill=accent, width=w2)
+    elif icon == "trophy":
+        d.polygon([(cx - s * 0.62, cy - s * 0.9), (cx + s * 0.62, cy - s * 0.9),
+                   (cx + s * 0.45, cy + s * 0.1), (cx - s * 0.45, cy + s * 0.1)], fill=ink)
+        d.arc([cx - s * 1.0, cy - s * 0.9, cx - s * 0.3, cy - s * 0.1], 90, 270, fill=ink, width=w2)
+        d.arc([cx + s * 0.3, cy - s * 0.9, cx + s * 1.0, cy - s * 0.1], 270, 90, fill=ink, width=w2)
+        d.rectangle([cx - s * 0.14, cy + s * 0.1, cx + s * 0.14, cy + s * 0.55], fill=accent)
+        d.rectangle([cx - s * 0.48, cy + s * 0.58, cx + s * 0.48, cy + s * 0.85], fill=ink)
+    elif icon == "target":
+        for rr, col in ((0.92, ink), (0.66, badge_bg), (0.42, accent), (0.18, ink)):
+            d.ellipse([cx - s * rr, cy - s * rr, cx + s * rr, cy + s * rr], fill=col)
+    elif icon == "calendar":
+        _rr(d, [cx - s * 0.85, cy - s * 0.72, cx + s * 0.85, cy + s * 0.85],
+                            radius=int(s * 0.14), fill=ink)
+        d.rectangle([cx - s * 0.85, cy - s * 0.72, cx + s * 0.85, cy - s * 0.28], fill=accent)
+        for dx in (-0.45, 0.45):
+            d.line([(cx + s * dx, cy - s * 0.95), (cx + s * dx, cy - s * 0.5)],
+                   fill=ink, width=w2)
+        for gy in (-0.02, 0.34):
+            for gx in (-0.5, -0.17, 0.17, 0.5):
+                d.ellipse([cx + s * gx - s * 0.07, cy + s * gy - s * 0.07,
+                           cx + s * gx + s * 0.07, cy + s * gy + s * 0.07], fill=badge_bg)
+    elif icon == "map":
+        d.polygon([(cx - s * 0.95, cy - s * 0.55), (cx - s * 0.32, cy - s * 0.8),
+                   (cx + s * 0.32, cy - s * 0.55), (cx + s * 0.95, cy - s * 0.8),
+                   (cx + s * 0.95, cy + s * 0.55), (cx + s * 0.32, cy + s * 0.8),
+                   (cx - s * 0.32, cy + s * 0.55), (cx - s * 0.95, cy + s * 0.8)], fill=ink)
+        d.line([(cx - s * 0.32, cy - s * 0.8), (cx - s * 0.32, cy + s * 0.55)],
+               fill=badge_bg, width=w2)
+        d.line([(cx + s * 0.32, cy - s * 0.55), (cx + s * 0.32, cy + s * 0.8)],
+               fill=badge_bg, width=w2)
+        d.ellipse([cx - s * 0.2, cy - s * 0.45, cx + s * 0.2, cy - s * 0.05], fill=accent)
+        d.polygon([(cx - s * 0.16, cy - s * 0.12), (cx + s * 0.16, cy - s * 0.12),
+                   (cx, cy + s * 0.3)], fill=accent)
+    elif icon == "cloud":
+        d.ellipse([cx - s * 0.95, cy - s * 0.25, cx - s * 0.05, cy + s * 0.55], fill=ink)
+        d.ellipse([cx - s * 0.5, cy - s * 0.72, cx + s * 0.42, cy + s * 0.4], fill=ink)
+        d.ellipse([cx + s * 0.05, cy - s * 0.3, cx + s * 0.95, cy + s * 0.55], fill=ink)
+        d.rectangle([cx - s * 0.8, cy + s * 0.15, cx + s * 0.8, cy + s * 0.58], fill=ink)
+    elif icon == "wifi":
+        for rr in (0.95, 0.68, 0.42):
+            d.arc([cx - s * rr, cy - s * rr + s * 0.35, cx + s * rr, cy + s * rr + s * 0.35],
+                  215, 325, fill=ink if rr > 0.5 else accent, width=w)
+        d.ellipse([cx - s * 0.13, cy + s * 0.42, cx + s * 0.13, cy + s * 0.68], fill=ink)
+    elif icon == "battery":
+        _rr(d, [cx - s, cy - s * 0.48, cx + s * 0.78, cy + s * 0.48],
+                            radius=int(s * 0.14), outline=ink, width=w2)
+        d.rectangle([cx + s * 0.82, cy - s * 0.2, cx + s, cy + s * 0.2], fill=ink)
+        _rr(d, [cx - s * 0.86, cy - s * 0.34, cx + s * 0.28, cy + s * 0.34],
+                            radius=int(s * 0.08), fill=accent)
+    elif icon == "thumbs":
+        d.polygon([(cx - s * 0.15, cy + s * 0.85), (cx - s * 0.15, cy - s * 0.05),
+                   (cx + s * 0.28, cy - s * 0.85), (cx + s * 0.62, cy - s * 0.8),
+                   (cx + s * 0.42, cy - s * 0.18), (cx + s * 0.92, cy - s * 0.18),
+                   (cx + s * 0.78, cy + s * 0.85)], fill=ink)
+        d.rectangle([cx - s * 0.85, cy - s * 0.05, cx - s * 0.32, cy + s * 0.85], fill=accent)
+    elif icon == "sun":
+        for i in range(8):
+            ang = i * math.pi / 4
+            d.line([(cx + s * 0.62 * math.cos(ang), cy + s * 0.62 * math.sin(ang)),
+                    (cx + s * 0.95 * math.cos(ang), cy + s * 0.95 * math.sin(ang))],
+                   fill=accent, width=w2)
+        d.ellipse([cx - s * 0.52, cy - s * 0.52, cx + s * 0.52, cy + s * 0.52], fill=ink)
+    elif icon == "moon":
+        d.ellipse([cx - s * 0.85, cy - s * 0.9, cx + s * 0.85, cy + s * 0.9], fill=ink)
+        d.ellipse([cx - s * 0.25, cy - s * 1.02, cx + s * 1.15, cy + s * 0.62], fill=badge_bg)
+        d.polygon([(cx + s * 0.55, cy - s * 0.75), (cx + s * 0.66, cy - s * 0.48),
+                   (cx + s * 0.92, cy - s * 0.48), (cx + s * 0.7, cy - s * 0.3),
+                   (cx + s * 0.8, cy - s * 0.05), (cx + s * 0.55, cy - s * 0.2),
+                   (cx + s * 0.32, cy - s * 0.05), (cx + s * 0.42, cy - s * 0.3),
+                   (cx + s * 0.2, cy - s * 0.48), (cx + s * 0.46, cy - s * 0.48)], fill=accent)
+    elif icon == "fire":
+        d.polygon([(cx, cy - s), (cx + s * 0.3, cy - s * 0.45), (cx + s * 0.72, cy - s * 0.55),
+                   (cx + s * 0.78, cy + s * 0.25), (cx + s * 0.45, cy + s * 0.85),
+                   (cx - s * 0.45, cy + s * 0.85), (cx - s * 0.78, cy + s * 0.25),
+                   (cx - s * 0.55, cy - s * 0.35), (cx - s * 0.22, cy - s * 0.05)], fill=ink)
+        d.polygon([(cx, cy - s * 0.18), (cx + s * 0.36, cy + s * 0.3),
+                   (cx + s * 0.2, cy + s * 0.8), (cx - s * 0.2, cy + s * 0.8),
+                   (cx - s * 0.36, cy + s * 0.3)], fill=accent)
+    elif icon == "leaf":
+        d.polygon([(cx + s * 0.85, cy - s * 0.9), (cx + s * 0.55, cy + s * 0.35),
+                   (cx - s * 0.1, cy + s * 0.72), (cx - s * 0.72, cy + s * 0.6),
+                   (cx - s * 0.55, cy - s * 0.25), (cx + s * 0.15, cy - s * 0.72)], fill=ink)
+        d.line([(cx - s * 0.75, cy + s * 0.85), (cx + s * 0.72, cy - s * 0.78)],
+               fill=badge_bg, width=w2)
+    elif icon == "car":
+        d.polygon([(cx - s, cy + s * 0.35), (cx - s * 0.85, cy - s * 0.12),
+                   (cx - s * 0.45, cy - s * 0.2), (cx - s * 0.22, cy - s * 0.62),
+                   (cx + s * 0.45, cy - s * 0.62), (cx + s * 0.72, cy - s * 0.18),
+                   (cx + s, cy + s * 0.05), (cx + s, cy + s * 0.35)], fill=ink)
+        d.polygon([(cx - s * 0.12, cy - s * 0.5), (cx + s * 0.36, cy - s * 0.5),
+                   (cx + s * 0.55, cy - s * 0.2), (cx - s * 0.28, cy - s * 0.2)], fill=accent)
+        for wx in (-0.58, 0.58):
+            d.ellipse([cx + s * wx - s * 0.24, cy + s * 0.22,
+                       cx + s * wx + s * 0.24, cy + s * 0.7], fill=ink)
+            d.ellipse([cx + s * wx - s * 0.1, cy + s * 0.36,
+                       cx + s * wx + s * 0.1, cy + s * 0.56], fill=badge_bg)
+    elif icon == "home":
+        d.polygon([(cx, cy - s * 0.95), (cx + s * 0.95, cy - s * 0.1),
+                   (cx + s * 0.68, cy - s * 0.1), (cx + s * 0.68, cy + s * 0.85),
+                   (cx - s * 0.68, cy + s * 0.85), (cx - s * 0.68, cy - s * 0.1),
+                   (cx - s * 0.95, cy - s * 0.1)], fill=ink)
+        d.rectangle([cx - s * 0.2, cy + s * 0.18, cx + s * 0.2, cy + s * 0.85], fill=accent)
+    elif icon == "key":
+        d.ellipse([cx - s * 0.95, cy - s * 0.55, cx - s * 0.1, cy + s * 0.3],
+                  outline=ink, width=w)
+        d.line([(cx - s * 0.18, cy - s * 0.02), (cx + s * 0.85, cy + s * 0.75)],
+               fill=ink, width=w)
+        d.line([(cx + s * 0.5, cy + s * 0.48), (cx + s * 0.82, cy + s * 0.3)],
+               fill=accent, width=w2)
+        d.line([(cx + s * 0.78, cy + s * 0.7), (cx + s * 1.0, cy + s * 0.42)],
+               fill=accent, width=w2)
+    elif icon == "doc":
+        d.polygon([(cx - s * 0.62, cy - s * 0.95), (cx + s * 0.28, cy - s * 0.95),
+                   (cx + s * 0.68, cy - s * 0.55), (cx + s * 0.68, cy + s * 0.95),
+                   (cx - s * 0.62, cy + s * 0.95)], fill=ink)
+        d.polygon([(cx + s * 0.28, cy - s * 0.95), (cx + s * 0.28, cy - s * 0.55),
+                   (cx + s * 0.68, cy - s * 0.55)], fill=accent)
+        for i, ly in enumerate((-0.25, 0.08, 0.41)):
+            d.line([(cx - s * 0.38, cy + s * ly),
+                    (cx + s * (0.42 if i < 2 else 0.15), cy + s * ly)],
+                   fill=badge_bg, width=w2)
+    else:  # অজানা icon হলেও খালি নয়
+        d.ellipse([cx - s * 0.8, cy - s * 0.8, cx + s * 0.8, cy + s * 0.8], fill=ink)
+
+
+def _icon_badge(img, d, scene, tpl, W, H, t_in, elapsed, layout):
+    """Icon badge: pop-in, float, pulse ring, হালকা sway। layout অনুযায়ী সাজ।"""
+    pop = _ease_out_back(t_in / 0.45)
+    if pop <= 0.01 or layout == "text":
+        return
+    hl = tpl["highlight"]
+    cx = W / 2 + 5 * math.sin(elapsed * 1.3)
+    cy = H * 0.185 + 7 * math.sin(elapsed * 1.6)
+    r = W * 0.105 * pop
+    if layout == "phone":
+        pw, ph = W * 0.34, H * 0.30
+        _rr(d, [cx - pw / 2, cy - ph / 2, cx + pw / 2, cy + ph / 2],
+                            radius=int(W * 0.045), outline=hl + (190,), width=4)
+        _rr(d, [cx - pw / 2 + 8, cy - ph / 2 + 8, cx + pw / 2 - 8, cy + ph / 2 - 8],
+                            radius=int(W * 0.035), fill=(0, 0, 0, 55) if not tpl["light"]
+                            else (255, 255, 255, 90))
+        d.ellipse([cx - 5, cy + ph / 2 - 22, cx + 5, cy + ph / 2 - 12], fill=hl + (220,))
+    for k in range(2):
+        ph = ((elapsed * 0.55 + k * 0.5) % 1.0)
+        rr = r * (1.12 + ph * 0.75)
+        d.ellipse([cx - rr, cy - rr, cx + rr, cy + rr],
+                  outline=hl + (int(120 * (1 - ph)),), width=3)
+    d.ellipse([cx - r, cy - r + 6, cx + r, cy + r + 6], fill=(0, 0, 0, 80))
+    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=hl + (255,))
+    d.ellipse([cx - r * 0.86, cy - r * 0.86, cx + r * 0.86, cy + r * 0.86],
+              outline=(255, 255, 255, 160) if not tpl["light"] else (255, 255, 255, 200),
+              width=3)
+    icon = str(scene.get("icon") or "bolt")
+    if icon not in md.ICON_NAMES:
+        icon = md.detect_icon(str(scene.get("voice_line", "")) + " " + str(scene.get("title", "")))
+    _draw_icon(d, icon, cx, cy, r, tpl["badge_ink"], tpl["accent"], hl)
+
+
+def _chart_bars(d, tpl, W, H, t_in, y_top):
+    """layout=chart: animated bar chart (সংখ্যা দাবি নয়, শুধু visual)।"""
+    margin = int(W * 0.14)
+    bw = int(W * 0.11)
+    gap = int(W * 0.055)
+    base = y_top + int(H * 0.115)
+    heights = (0.38, 0.58, 0.46, 0.82, 1.0)
+    x = margin
+    for i, hf in enumerate(heights):
+        p = _ease_out_back((t_in - 0.35 - i * 0.13) / 0.5)
+        bh = int(H * 0.105 * hf * max(0.0, p))
+        col = tpl["highlight"] if i == len(heights) - 1 else tpl["accent"]
+        if bh > 4:
+            _rr(d, [x, base - bh, x + bw, base], radius=7, fill=col + (235,))
+        x += bw + gap
+    d.line([(margin - 8, base + 3), (W - margin + 8, base + 3)],
+           fill=tpl["text"] + (170,), width=3)
+
+
+# ---------- kinetic typography ----------
+def _kinetic_title(d, title, tpl, W, H, t_in, dur, y_frac=0.335):
+    margin = int(W * 0.08)
+    tf, lines, _overflow = fit_text(d, title, int(W * 0.088),
+                                    W - 2 * margin, max_lines=3, min_size=20)
+    base_size = tf.size
+    words = [ln.split() for ln in lines]
+    total_words = sum(len(w) for w in words) or 1
+    span = max(0.5, min(dur * 0.55, 0.16 * total_words + 0.35))
+    zoom = 1 + 0.045 * _ease_out_cubic((t_in - span) / max(dur - span, 0.1))
+    line_h = int(base_size * 1.28 * zoom)
+    y0 = int(H * y_frac)
+    hl_word = tpl["accent"] if tpl["highlight"] == tpl["text"] else tpl["highlight"]
+    stroke = (255, 255, 255) if tpl["light"] else (0, 0, 0)
+    wi = 0
+    for li, line_words in enumerate(words):
+        widths = [_text_w(d, w, tf) * zoom for w in line_words]
+        gap = max(_text_w(d, " ", tf), tf.size * 0.30) * zoom
+        line_w = sum(widths) + gap * max(0, len(line_words) - 1)
+        x = (W - line_w) / 2
+        y = y0 + li * line_h
+        for w, ww in zip(line_words, widths):
+            start = span * (wi / total_words)
+            p = _clamp01((t_in - start) / 0.34)
+            if p > 0:
+                pop = _ease_out_back(p)
+                size = max(10, int(base_size * zoom * (0.55 + 0.45 * pop)))
+                wf = _font(size)
+                w_now = _text_w(d, w, wf)
+                dy = (1 - _ease_out_cubic(p)) * 46
+                dx = (1 - _ease_out_cubic(p)) * (26 if wi % 2 == 0 else -26)
+                alpha = int(255 * _clamp01(p * 1.6))
+                last = (wi == total_words - 1)
+                col = hl_word if last else tpl["text"]
+                _draw_text(d, (x + (ww - w_now) / 2 + dx, y + dy), w, wf,
+                           col + (alpha,), stroke_width=2,
+                           stroke_fill=stroke + (alpha,))
+                if last and p > 0.55:
+                    uw = ww * _ease_out_cubic((p - 0.55) / 0.45)
+                    uy = y + int(base_size * zoom * 1.16)
+                    d.rounded_rectangle([x, uy, x + uw, uy + 6], radius=3,
+                                        fill=hl_word + (230,))
+            x += ww + gap
+            wi += 1
+    return y0 + len(words) * line_h
+
+
+def _clean_kicker(scene):
+    """Kicker থেকে page/scene/ধাপের সংখ্যা সরাও; অর্থবহ লেখা না থাকলে
+    scene type অনুযায়ী ছোট লেখা দাও। সংখ্যা কখনো দেখাবে না।"""
+    import re
+    k = str(scene.get("kicker") or "").strip()
+    k = re.sub(r"[0-9০-৯]+(?:\s*/\s*[0-9০-৯]+)?", "", k)
+    k = re.sub(r"(?i)\b(page|scene|step|part)\b", "", k)
+    k = re.sub(r"(ধাপ|অধ্যায়|পৃষ্ঠা)\s*[·\-–—:]?", "", k)
+    k = re.sub(r"\s+", " ", k).strip(" ·-–—:।")
+    if k:
+        return k[:60]
+    return {"hook": "শুরু করা যাক", "warning": "সতর্ক থাকুন",
+            "cta": "শেষ কথা", "step": "এবার দেখুন"}.get(
+                str(scene.get("type") or ""), "দেখুন")
+
+
+def _scene_frame(scene, idx, total, size_key, t_in, dur, elapsed, total_dur, tpl):
+    from PIL import Image, ImageDraw
+    W, H = SIZES.get(size_key, (540, 960))
+    img = _background(W, H, tpl, idx, elapsed).convert("RGBA")
+    d = ImageDraw.Draw(img, "RGBA")
+    margin = int(W * 0.08)
+    hl = tpl["highlight"]
+    layout = str(scene.get("layout") or "text-icon")
+
+    # kicker chip: বাঁ দিক থেকে slide-in। Page/scene সংখ্যা কখনো নয় —
+    # kicker-এ সংখ্যা থাকলেও (ধাপ ১, 1/6) সরিয়ে অর্থবহ লেখা রাখা হয়।
+    kicker = _clean_kicker(scene)
+    kf, _klines, _kov = fit_text(d, kicker, max(19, W // 24),
+                                 W - 2 * margin - 40, max_lines=1, min_size=14)
+    kw = _text_w(d, kicker, kf) + 40
+    kp = _ease_out_back(t_in / 0.4)
+    kx = margin - (1 - kp) * (kw + margin)
+    ky = int(H * 0.055)
+    d.rounded_rectangle([kx, ky, kx + kw, ky + kf.size + 20], radius=18, fill=hl)
+    _draw_text(d, (kx + 20, ky + 7), kicker, kf, tpl["chip_ink"])
+    # scene counter/page সংখ্যা নেই (Tahsan-এর নির্দেশ) — শুধু নিচে progress bar
+
+    _icon_badge(img, d, scene, tpl, W, H, t_in, elapsed, layout)
+
+    title = str(scene.get("title") or "")
+    y = _kinetic_title(d, title, tpl, W, H, t_in, dur,
+                       y_frac=0.30 if layout == "text" else 0.335)
+
+    if layout == "chart":
+        _chart_bars(d, tpl, W, H, t_in, y + 8)
+        y += int(H * 0.135)
+
+    # sub: fade + slide-up
+    sub = str(scene.get("sub") or "")
+    if sub:
+        sp = _ease_out_cubic((t_in - 0.45) / 0.5)
+        if sp > 0:
+            sf, sub_lines, _sov = fit_text(d, sub, max(19, W // 25),
+                                           W - 2 * margin, max_lines=2,
+                                           bold=False, min_size=14)
+            sy = y + 16 + (1 - sp) * 30
+            for ln in sub_lines:
+                _draw_text(d, ((W - _text_w(d, ln, sf)) / 2, sy), ln, sf,
+                           tpl["sub"] + (int(235 * sp),))
+                sy += int(sf.size * 1.32)
+
+    # subtitle karaoke: চলতি শব্দ highlight + একটু বড়
+    line = str(scene.get("subtitle") or scene.get("voice_line") or "")
+    if line:
+        bf, blines, _bov = fit_text(d, line, max(20, W // 24),
+                                    W - 2 * margin - 28, max_lines=3,
+                                    min_size=15)
+        timings = scene.get("word_timings") or word_timings(line, dur)
+        spoken_now = spoken_count(timings, t_in)
+        if len(blines) > 3:
+            # শব্দ হারাবে না: চলতি শব্দের আশপাশের ৩ line-এর window
+            upto, start_line = 0, 0
+            for li, ln in enumerate(blines):
+                upto += len(ln.split())
+                if spoken_now <= upto:
+                    start_line = max(0, min(li, len(blines) - 3)); break
+            else:
+                start_line = len(blines) - 3
+            seen_before = sum(len(x.split()) for x in blines[:start_line])
+            blines = blines[start_line:start_line + 3]
+        else:
+            seen_before = 0
+        bh = len(blines) * int(bf.size * 1.34) + 30
+        by = H - bh - int(H * 0.055)
+        d.rounded_rectangle([margin, by, W - margin, by + bh], radius=16,
+                            fill=tpl["subtitle_bg"])
+        d.rounded_rectangle([margin, by, margin + 7, by + bh], radius=3, fill=hl)
+        spoken = max(1, spoken_now)
+        yy = by + 15
+        seen = seen_before
+        for ln in blines:
+            ws = ln.split()
+            widths = [_text_w(d, w, bf) for w in ws]
+            gap = max(_text_w(d, " ", bf), bf.size * 0.30)
+            x = (W - (sum(widths) + gap * max(0, len(ws) - 1))) / 2
+            for w, ww in zip(ws, widths):
+                seen += 1
+                current = (seen == spoken)
+                col = tpl["karaoke"] if seen <= spoken else tpl["subtitle_text"]
+                if current:
+                    big = _font(int(bf.size * 1.14))
+                    bw_ = _text_w(d, w, big)
+                    _draw_text(d, (x + (ww - bw_) / 2, yy - int(bf.size * 0.07)), w, big, col)
+                else:
+                    _draw_text(d, (x, yy), w, bf, col)
+                x += ww + gap
+            yy += int(bf.size * 1.34)
+
+    # progress bar: সরু, গোল মাথা, glow — dot নেই
+    bar_y = H - 10
+    track = (15, 23, 42, 60) if tpl["light"] else (255, 255, 255, 45)
+    d.rounded_rectangle([0, bar_y, W, H], radius=5, fill=track)
+    pw = int(W * _clamp01(elapsed / max(total_dur, 0.1)))
+    if pw > 4:
+        d.rounded_rectangle([0, bar_y, pw, H], radius=5, fill=hl)
+        d.ellipse([pw - 7, bar_y - 3, pw + 7, H + 3],
+                  fill=(255, 255, 255, 235) if not tpl["light"] else hl + (255,))
+    return img.convert("RGB")
+
+
+def _transition(prev, cur, p, W, H, kind=0):
+    """Scene বদল ঘুরিয়ে: 0=slide+fade, 1=fade, 2=zoom+fade।"""
+    from PIL import Image
+    p = _ease_in_out(p)
+    if kind == 1:
+        return Image.blend(prev, cur, p)
+    if kind == 2:
+        scale = _lerp(1.09, 1.0, p)
+        nw, nh = int(W * scale), int(H * scale)
+        big = cur.resize((nw, nh), Image.BILINEAR)
+        x0, y0 = (nw - W) // 2, (nh - H) // 2
+        zoomed = big.crop((x0, y0, x0 + W, y0 + H))
+        return Image.blend(prev, zoomed, p)
+    out = Image.blend(prev, cur, p)
+    shift = int((1 - p) * W * 0.16)
+    if shift > 0:
+        out.paste(cur.crop((0, 0, W - shift, H)), (shift, 0))
+    return out
+
+
+def render_mp4(project, audio_file, out_mp4, fps=24):
     """Scene + mixed audio -> MP4। সফল হলে Path, না হলে exception (সৎ)।"""
     exe = _ffmpeg()
     if not exe:
@@ -149,6 +895,10 @@ def render_mp4(project, audio_file, out_mp4, fps=12):
     size_key = project.get("size", "9:16")
     W, H = SIZES.get(size_key, (540, 960))
     total_dur = sum(float(s.get("seconds", 5)) for s in scenes)
+    # template: scene-এ থাকলে সেটা, না হলে app নিজে বাছে (পরপর একই নয়)
+    tpl_ids = md.choose_templates(scenes, project.get("video_type", "tutorial"),
+                                  project.get("kind", "motion"),
+                                  project.get("topic", ""))
     cmd = [exe, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{W}x{H}", "-r", str(fps), "-i", "-"]
     if audio_file and Path(audio_file).exists():
@@ -159,14 +909,22 @@ def render_mp4(project, audio_file, out_mp4, fps=12):
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     elapsed = 0.0
+    prev_last = None
+    trans = 0.38
     try:
         for idx, scene in enumerate(scenes):
             dur = float(scene.get("seconds", 5))
             frames = max(1, int(round(dur * fps)))
+            tpl = md.template_by_id(tpl_ids[idx]) or md.TEMPLATES[0]
             for f in range(frames):
+                t_in = f / fps
                 img = _scene_frame(scene, idx, len(scenes), size_key,
-                                   f / fps, dur, elapsed + f / fps, total_dur)
+                                   t_in, dur, elapsed + t_in, total_dur, tpl)
+                if prev_last is not None and t_in < trans:
+                    img = _transition(prev_last, img, t_in / trans, W, H, idx % 3)
                 proc.stdin.write(img.tobytes())
+                if f == frames - 1:
+                    prev_last = img
             elapsed += dur
         proc.stdin.close()
     except BrokenPipeError:

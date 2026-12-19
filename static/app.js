@@ -42,6 +42,9 @@ async function load(){
   fillSelect($("size"),D.sizes,"9:16"); fillSelect($("emotion"),D.emotions);
   fillSelect($("trEmotion"),D.emotions);
   selStyle = "auto";
+  if($("fixedVoice")){ $("fixedVoice").value=(D.settings&&D.settings.fixed_voice)||"gemini";
+    $("fixedVoice").onchange=e=>{ saveSettings({fixed_voice:e.target.value});
+      toast("নির্দিষ্ট voice বসেছে: "+e.target.value); }; }
   renderStyles(); renderProjects(); renderTriggers(); renderQueue(); renderProviders(); renderVoice(); renderPublish(); renderInstructions();
   if(D.projects.length) openProject(D.projects[0], false);
 }

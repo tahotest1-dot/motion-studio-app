@@ -23,6 +23,9 @@ from studio_data import (STYLES, VOICE_PROFILES, VOICES, MUSIC_TRACKS, MUSICS,
 import audio_engine
 import voice_direction as vd
 import instructions as ins
+import motion_design as md  # v14: ১০ template + ৪৫ icon + মিথ্যা দাবির gate
+import quality  # v15: render-পরের quality gate
+import storage  # v15: SQLite storage layer (stdlib, Postgres-এ যাওয়ার পথ খোলা)
 LOCK = threading.Lock()
 CLONE_SLOTS = vd.CLONE_SLOTS  # v9: ৮টা emotion/style reference (এক বড় sample থেকে ভাগ)
 VOICE_DIR = Path(os.environ.get("MOTION_VOICE_DIR", BASE / "data" / "voice-samples"))
@@ -35,7 +38,8 @@ SIZES = {"9:16": [1080, 1920], "16:9": [1920, 1080], "1:1": [1080, 1080], "4:5":
 EMOTIONS = ["উৎসাহী", "বন্ধুসুলভ", "অবাক", "সিরিয়াস", "হাসিখুশি CTA"]
 VIDEO_TYPES = ["tutorial", "news", "list", "documentary", "phone-review", "advertising", "story"]
 LAYOUTS = ["text", "text-icon", "text-image", "chart", "phone"]
-ICONS = ["bolt", "gift", "shield", "cart", "phone", "star", "check", "bell", "heart", "play"]  # remotion-template-এর IconName-এর সাথে মিলিয়ে
+ICONS = md.ICON_NAMES  # v14: ৪৫টা vector icon (motion_design.py)
+TEMPLATES = md.TEMPLATE_IDS  # v14: ১০টা colour/template style
 
 # ---------- Strict Rules (app-এ দৃশ্যমান + code-এ প্রয়োগ) ----------
 RULES = [
@@ -45,6 +49,8 @@ RULES = [
  "শব্দসীমা: title সর্বোচ্চ ৮ শব্দ, sub সর্বোচ্চ ১২ শব্দ, সহজ বাংলা + AI/Free keyword।",
  "সততা: প্রমাণ ছাড়া 'unlimited free' বলা যাবে না, আসল limit warning scene-এ বলতে হবে।",
  "Visual: পরপর একই icon/layout নয়, মুখে যা বলা হবে স্ক্রিনে তাই দেখা যাবে।",
+ "Design v14: ১০টা template + ৪৫টা icon থেকে app নিজে scene অনুযায়ী বাছে, পরপর একই template/icon/layout নয়।",
+ "মিথ্যা দাবি নিষেধ: '১০০% ফ্রি'/'ওয়াটারমার্ক নাই'/'unlimited'/'শূন্য টাকায় সব' প্রমাণ ছাড়া নয়; code নিজে বদলে সৎ লেখা বসায়, warning scene-এ আসল limit বলা বাধ্যতামূলক।",
  "Auto idea: প্রতিদিন trending থেকে বিষয় আসবে, আগের বিষয় repeat হবে না, তোমাকে idea দিতে হবে না।",
  "Publish gate: তোমার Final OK ছাড়া কিছু publish হবে না।",
  "Quality gate: প্রতিটা ভিডিও code দিয়ে /100 score হবে, দুর্বল হলে auto-repair হবে।",
@@ -60,18 +66,33 @@ def repair_scenes(scenes):
         return scenes
     scenes[0]["type"] = "hook"; scenes[-1]["type"] = "cta"
     for s in scenes:
+        # v14 মিথ্যা দাবির gate: AI লিখলেও code বদলে সৎ লেখা বসায়
+        for field in ("kicker", "title", "sub", "voice_line"):
+            if s.get(field):
+                s[field], _hits = md.sanitize_claims(s[field])
         s["title"] = " ".join(str(s.get("title","")).split()[:8]) or "শিরোনাম"
         s["sub"] = " ".join(str(s.get("sub","")).split()[:12])
         if not str(s.get("voice_line","")).strip():
             s["voice_line"] = s["title"]
-    if not any(s.get("type") == "warning" for s in scenes) and len(scenes) < 10:
-        scenes.insert(len(scenes) - 1, {"id": uuid.uuid4().hex[:8], "type": "warning",
-            "kicker": "সতর্ক থাকুন", "title": "ফ্রি limit আছে", "sub": "limit শেষ হলে পরের AI ধরবে",
-            "seconds": 3.0, "layout": "text-icon", "icon": "shield", "emotion": "সিরিয়াস",
-            "voice_line": "মনে রাখুন, ফ্রি limit আছে, limit শেষ হলে পরের AI নিজে ধরবে।"})
+    if not any(s.get("type") == "warning" for s in scenes):
+        if len(scenes) < 10:
+            scenes.insert(len(scenes) - 1, {"id": uuid.uuid4().hex[:8], "type": "warning",
+                "kicker": "সতর্ক থাকুন", "title": "ফ্রি limit আছে", "sub": "limit শেষ হলে অপেক্ষা বা পরের উপায়",
+                "seconds": 3.0, "layout": "text-icon", "icon": "warning", "emotion": "সিরিয়াস",
+                "template": "news-red", "voice_line": md.HONEST_LIMIT_LINE})
+        else:  # লম্বা ভিডিও: scene সংখ্যা না বদলে মাঝের একটাকে warning করো
+            w = scenes[(len(scenes) * 2) // 3]
+            w["type"] = "warning"; w["icon"] = "warning"; w["template"] = "news-red"
+            if not md.has_honest_limit(w.get("voice_line", "")):
+                w["voice_line"] = (str(w.get("voice_line", "")).rstrip() + " " + md.HONEST_LIMIT_LINE).strip()
+    for s in scenes:  # warning থাকলেও সৎ limit লাইন বাধ্যতামূলক
+        if s.get("type") == "warning" and not md.has_honest_limit(s.get("voice_line", "")):
+            s["voice_line"] = (str(s.get("voice_line", "")).rstrip() + " " + md.HONEST_LIMIT_LINE).strip()
     for i in range(1, len(scenes)):
         if scenes[i].get("icon") == scenes[i-1].get("icon"):
-            scenes[i]["icon"] = next(x for x in ICONS if x != scenes[i]["icon"])
+            scenes[i]["icon"] = md.next_icon(scenes[i]["icon"], scenes[i-1]["icon"])
+        if scenes[i].get("template") and scenes[i]["template"] == scenes[i-1].get("template"):
+            scenes[i]["template"] = None  # sync/render নিজে আলাদা বাছবে
     if len(scenes) >= 4 and not any("ট্রিক" in str(x.get("kicker","")) for x in scenes):
         scenes[len(scenes)//2]["kicker"] = "আসল ট্রিক পরের ধাপে"
     return scenes
@@ -107,7 +128,7 @@ def _http_json(url, payload, headers, timeout=45):
 def call_provider(pid, prompt):
     """একটা provider ডাকো; সফল হলে text, ব্যর্থ/limit হলে exception (rotation পরেরটায় যাবে)।"""
     if pid == "gemini":
-        key = os.environ["GEMINI_API_KEY"]
+        key = os.environ["GEMINI_API_KEY"].strip().strip('"').strip("'").strip()
         model = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
         d = _http_json(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                        {"contents": [{"parts": [{"text": prompt}]}]}, {"x-goog-api-key": key})
@@ -145,10 +166,11 @@ STRICT GATES (একটা ভাঙলে নিজে rewrite করে তা
 4) title সর্বোচ্চ 8 শব্দ, sub 12, সহজ বাংলা+AI/Free keyword, যুক্তাক্ষর ঠিক,
 রোবোটিক লাইন নিষেধ, এক scene-এ এক idea।
 5) Visual বৈচিত্র্য: পরপর একই icon/layout নয়, মুখে যা স্ক্রিনে তাই।
-5b) Voice: প্রতি scene-এ আলাদা emotion দাও (hook=উৎসাহী, step=বন্ধুসুলভ, বিস্ময়=অবাক, warning=সিরিয়াস, CTA=হাসিখুশি CTA); voice_line ছোট বাক্যে, সংখ্যা ও ইংরেজি নাম এমনভাবে লেখো যাতে উচ্চারণ পরিষ্কার হয়; রোবোটিক একঘেয়ে লাইন নিষেধ।
+5a) {design_rules}
+5b) Voice direction (Gemini TTS-এ script-এর সাথেই যাবে): প্রতি scene-এ আলাদা emotion দাও (hook=উৎসাহী, step=বন্ধুসুলভ, বিস্ময়=অবাক, warning=সিরিয়াস, CTA=হাসিখুশি CTA); voice_line ছোট বাক্যে, সংখ্যা ও ইংরেজি নাম এমনভাবে লেখো যাতে উচ্চারণ পরিষ্কার হয়; রোবোটিক একঘেয়ে লাইন নিষেধ; script type অনুযায়ী tone ঠিক করো (মজার=বন্ধুসুলভ প্রাণবন্ত, documentary/news=গম্ভীর স্পষ্ট, গল্প=স্বাভাবিক আবেগী), voice_line-এ বিরতির জায়গায় দাঁড়ি/কমা ঠিকমতো দাও যাতে pause ও emphasis স্বাভাবিক হয়।
 6) নিজে score করো /100, 90-এর নিচে হলে দুর্বল scene আগে ঠিক করো।
 শুধু JSON দাও, অন্য কিছু নয়:
-{{"script":"পুরো voiceover লেখা","scenes":[{{"type":"hook|point|step|warning|cta","kicker":"ছোট উপরের লেখা","title":"বড় লেখা","sub":"নিচের লেখা","seconds":3.5,"layout":"text-icon","icon":"bolt","emotion":"উৎসাহী","voice_line":"এই scene-এ যা বলা হবে"}}]}}
+{{"script":"পুরো voiceover লেখা","scenes":[{{"type":"hook|point|step|warning|cta","kicker":"ছোট উপরের লেখা","title":"বড় লেখা","sub":"নিচের লেখা","seconds":3.5,"layout":"text-icon","icon":"bolt","template":"dark-neon","emotion":"উৎসাহী","voice_line":"এই scene-এ যা বলা হবে"}}]}}
 ৬-৯টা scene দাও।"""
 
 def parse_ai_scenes(text):
@@ -169,15 +191,22 @@ def parse_ai_scenes(text):
             "sub": str(s.get("sub", ""))[:140],
             "seconds": max(1.5, min(12.0, float(s.get("seconds", 3.5)))),
             "layout": s.get("layout") if s.get("layout") in LAYOUTS else "text-icon",
-            "icon": s.get("icon") if s.get("icon") in ICONS else "bolt",
+            "icon": s.get("icon") if s.get("icon") in ICONS else md.detect_icon(
+                str(s.get("voice_line", "")) + " " + str(s.get("title", ""))),
+            "template": s.get("template") if s.get("template") in TEMPLATES else None,
             "emotion": str(s.get("emotion", "বন্ধুসুলভ"))[:30],
             "voice_line": str(s.get("voice_line", s.get("title", "")))[:300],
         })
-    for i in range(1, len(clean)):  # পরপর একই icon/layout নয়
+    for c in clean:  # v14: মিথ্যা দাবি code-এই বদলে সৎ লেখা
+        for field in ("kicker", "title", "sub", "voice_line"):
+            c[field], _h = md.sanitize_claims(c[field])
+    for i in range(1, len(clean)):  # পরপর একই icon/layout/template নয়
         if clean[i]["icon"] == clean[i-1]["icon"]:
-            clean[i]["icon"] = next(x for x in ICONS if x != clean[i]["icon"])
+            clean[i]["icon"] = md.next_icon(clean[i]["icon"], clean[i-1]["icon"])
         if clean[i]["layout"] == clean[i-1]["layout"]:
             clean[i]["layout"] = next(x for x in LAYOUTS if x != clean[i]["layout"])
+        if clean[i].get("template") and clean[i]["template"] == clean[i-1].get("template"):
+            clean[i]["template"] = None
     return str(d.get("script", ""))[:4000], clean
 
 def template_fallback(topic, kind, vtype, emotion, seconds):
@@ -201,27 +230,51 @@ def template_fallback(topic, kind, vtype, emotion, seconds):
 def default_store():
     return {"projects": [], "triggers": [], "queue": [], "custom_styles": [], "favorites": [],
             "settings": {"provider_order": [p["id"] for p in PROVIDERS],
+                         "fixed_voice": "gemini",  # v15: নির্দিষ্ট voice, চুপচাপ বদল নয়
                          "style_order": [s["id"] for s in STYLES],
                          "section_order": ["new", "projects", "editor", "voice", "triggers", "queue", "ai"]}}
 
 def load_store():
-    if DATA_FILE.exists():
-        try:
-            d = json.loads(DATA_FILE.read_text(encoding="utf-8"))
-            base = default_store(); base.update(d)
-            base["settings"] = {**default_store()["settings"], **d.get("settings", {})}
-            return base
-        except Exception:
-            pass
+    # v15: SQLite থেকে; পুরনো data/store.json থাকলে প্রথমবার migrate হয়
+    # (storage.backend())। DB খালি হলে default।
+    try:
+        d = storage.backend().load()
+    except Exception:
+        d = None
+    if isinstance(d, dict):
+        base = default_store(); base.update(d)
+        base["settings"] = {**default_store()["settings"], **d.get("settings", {})}
+        return base
     return default_store()
 
 def save_store(store):
-    DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = DATA_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(store, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(DATA_FILE)
+    # v15: এক transaction-এ SQLite-এ; memory/file-এ অর্ধেক লেখা নয়।
+    storage.backend().save(store)
+
+def sync_voice_metadata():
+    """Voice sample metadata (manifest + slot অবস্থা) DB-তে রাখো; audio
+    file disk-এই থাকে। ব্যর্থ হলেও মূল কাজ থামবে না।"""
+    try:
+        manifest = vd.read_manifest(VOICE_DIR) if VOICE_DIR.exists() else None
+        storage.backend().save_voice_metadata(manifest, clone_status())
+    except Exception:
+        pass
+
+def restore_voice_metadata():
+    """Restart-এর পর manifest.json হারালে DB থেকে ফিরিয়ে আনো।"""
+    try:
+        if VOICE_DIR.exists() and (VOICE_DIR / "manifest.json").exists():
+            return
+        meta = storage.backend().load_voice_metadata()
+        if meta and meta.get("manifest"):
+            VOICE_DIR.mkdir(parents=True, exist_ok=True)
+            (VOICE_DIR / "manifest.json").write_text(
+                json.dumps(meta["manifest"], ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
 
 STORE = load_store()
+restore_voice_metadata()
 
 # ---------- v10 editable instructions: default backend-এ, Settings থেকে যোগ/বদল ----------
 # Override store-এ থাকে (settings.instruction_overrides / custom_instructions);
@@ -282,6 +335,7 @@ def generate(topic, kind, vtype, emotion, seconds):
     """Rotation: ক্রম অনুযায়ী AI চেষ্টা, সব ব্যর্থ হলে template fallback + retry queue নোট।"""
     attempts = []
     prompt = AI_PROMPT.format(topic=topic, kind=kind, vtype=vtype, emotion=emotion, seconds=seconds,
+        design_rules=md.DESIGN_PROMPT_RULES,
         instructions=effective_prompt_block(["trending_research","viral_script","audio_script_clone","scene_icon_sync","packaging","quality_gates"]))
     for st in provider_status(STORE["settings"]["provider_order"]):
         if not st["key_set"]:
@@ -349,40 +403,34 @@ def choose_style(topic, kind="motion", vtype="tutorial", emotion="উৎসা�
 
 # ---------- Duration options + audio-script-icon/image/movement sync (A-Z auto) ----------
 DURATION_OPTIONS = [15, 30, 45, 60, 240, 300, 600, 1200]  # সেকেন্ড; 240=4মি 300=5মি 600=10মি 1200=20মি
-_ICON_KEYWORDS = [("phone", ["ফোন","মোবাইল","phone","অ্যাপ","app","স্ক্রিন"]),
- ("gift", ["ফ্রি","free","উপহার","অফার","ছাড়"]), ("shield", ["সতর্ক","limit","ভুল","নিরাপদ","warning"]),
- ("bell", ["subscribe","follow","বেল","নোটিফিকেশন","cta"]), ("cart", ["কিনুন","দাম","বিক্রি","price"]),
- ("star", ["সেরা","best","টপ","top","রেটিং"]), ("check", ["ধাপ","step","করুন","click","বাটন","শেষ"]),
- ("heart", ["ভালো","পছন্দ","ভালোবাসা"]), ("play", ["ভিডিও","video","চালাও","দেখুন"]),
- ("bolt", ["ai","দ্রুত","শক্তি","নতুন","আপডেট"])]
+_ICON_KEYWORDS = md.ICON_KEYWORDS  # v14: ৪৫ icon-এর keyword
 _MOVEMENTS = ["zoom-in", "pan-left", "pop", "pan-right", "zoom-out", "slide-up"]
 def _icon_for(text, fallback="bolt"):
-    t = str(text).lower()
-    for icon, words in _ICON_KEYWORDS:
-        if any(w in t for w in words):
-            return icon
-    return fallback
-def sync_scenes(scenes, topic=""):
+    return md.detect_icon(text, fallback)
+def sync_scenes(scenes, topic="", vtype="tutorial", kind="motion"):
     """প্রতিটা scene-এ start/end, subtitle, icon, image keyword, movement — voice_line-এর সাথে sync।"""
     t = 0.0
     for i, s in enumerate(scenes):
         line = str(s.get("voice_line") or s.get("title") or "")
-        s["icon"] = _icon_for(line + " " + str(s.get("title","")), s.get("icon", "bolt"))
+        s["icon"] = ("warning" if s.get("type") == "warning" else
+                     _icon_for(line + " " + str(s.get("title","")), s.get("icon", "bolt")))
         if i and s["icon"] == scenes[i-1]["icon"]:
-            s["icon"] = next(x for x in ICONS if x != s["icon"])
+            s["icon"] = md.next_icon(s["icon"], scenes[i-1]["icon"])
         # image: নিজের generated visual-এর keyword (placeholder নয়, render-এ gradient+icon দিয়ে তৈরি)
         s["image_keyword"] = (topic + " " + str(s.get("title",""))).strip()[:80]
         s["image_source"] = "own-generated"
-        s["layout"] = "text-image" if i % 3 == 1 else ("phone" if s["icon"] == "phone" else "text-icon")
+        # layout বৈচিত্র্য: chart/phone/text ঘুরিয়ে, পরপর একই নয়
+        s["layout"] = ("phone" if s["icon"] == "phone" else
+                       "chart" if s["icon"] in ("chart", "money", "target") else
+                       "text" if i % 5 == 4 and s.get("type") in ("point", "step") else
+                       "text-image" if i % 3 == 1 else "text-icon")
+        if i and s["layout"] == scenes[i-1].get("layout"):
+            s["layout"] = "text-icon" if s["layout"] != "text-icon" else "text-image"
         s["movement"] = _MOVEMENTS[i % len(_MOVEMENTS)]
         # v10: voice_line-এর প্রতিটা বিষয় auto-detect -> visual cue (সময় ভাগসহ)
-        cues, seen_ic = [], set()
-        for icon, words in _ICON_KEYWORDS:
-            hit = next((w for w in words if w in line.lower()), None)
-            if hit and icon not in seen_ic:
-                seen_ic.add(icon)
-                cues.append({"word": hit, "icon": icon,
-                             "visual": f"{hit} বলার সময় {icon} icon বড় করে দেখাও"})
+        cues = [{"word": hit, "icon": icon,
+                 "visual": f"{hit} বলার সময় {icon} icon বড় করে দেখাও"}
+                for icon, hit in md.detect_icons(line)[:4]]
         if not cues:
             cues = [{"word": str(s.get("title",""))[:30], "icon": s["icon"],
                      "visual": "title-এর বিষয় iconসহ দেখাও"}]
@@ -394,10 +442,13 @@ def sync_scenes(scenes, topic=""):
         s["detected_items"] = [c["word"] for c in cues]
         s["start"] = round(t, 3); t += float(s["seconds"]); s["end"] = round(t, 3)
         s["subtitle"] = line
+    # v14 template: scene type/বিষয় অনুযায়ী app নিজে বাছে, পরপর একই নয়
+    for s, tid in zip(scenes, md.choose_templates(scenes, vtype, kind, topic)):
+        s["template"] = tid
     return scenes
 _CHAPTER_BEATS = ["কেন এটা দরকার", "কোথা থেকে শুরু", "প্রথম সেটআপ", "আসল কাজের ধাপ",
  "উদাহরণ দিয়ে দেখুন", "সাধারণ ভুল", "ভালো ফল পাওয়ার ট্রিক", "নিজে যাচাই করুন"]
-def expand_to_duration(scenes, topic, seconds, emotion="উৎসাহী"):
+def expand_to_duration(scenes, topic, seconds, emotion="উৎসাহী", vtype="tutorial", kind="motion"):
     """Long video: base scene-গুলোকে chapter ধরে beat-এ ভাগ করে target duration পর্যন্ত বাড়াও।
     AI একবারেই ২০ মিনিটের JSON দিতে পারে না — chapter কাঠামো deterministic, প্রতি beat-এ
     আলাদা title/voice/icon/movement, মোট সময় target-এর ±৫%-এর মধ্যে।"""
@@ -407,7 +458,7 @@ def expand_to_duration(scenes, topic, seconds, emotion="উৎসাহী"):
         total = sum(s["seconds"] for s in scenes) or 1
         for s in scenes:
             s["seconds"] = round(max(1.5, s["seconds"] * seconds / total), 2)
-        return sync_scenes(repair_scenes(scenes), topic)
+        return sync_scenes(repair_scenes(scenes), topic, vtype, kind)
     per_scene = 6.0
     n = max(12, round(seconds / per_scene))
     hook, cta = scenes[0], scenes[-1]
@@ -417,10 +468,10 @@ def expand_to_duration(scenes, topic, seconds, emotion="উৎসাহী"):
         base = middle[i % len(middle)]
         beat = _CHAPTER_BEATS[i % len(_CHAPTER_BEATS)]
         chapter = i // len(_CHAPTER_BEATS) + 1
-        title = " ".join((beat if i < len(_CHAPTER_BEATS) else f"{beat} {chapter}").split()[:8])
+        title = " ".join(beat.split()[:8])
         out.append({"id": uuid.uuid4().hex[:8],
             "type": "warning" if "ভুল" in beat else ("step" if i % 2 else "point"),
-            "kicker": f"অধ্যায় {chapter} · ধাপ {i+1}", "title": title,
+            "kicker": beat, "title": title,
             "sub": " ".join(str(base.get("sub") or topic).split()[:12]),
             "seconds": per_scene, "layout": "text-icon", "icon": base.get("icon", "bolt"),
             "emotion": ("সিরিয়াস" if "ভুল" in beat else
@@ -428,7 +479,7 @@ def expand_to_duration(scenes, topic, seconds, emotion="উৎসাহী"):
                         "উৎসাহী" if i % 4 == 0 else "বন্ধুসুলভ"),
             "voice_line": f"{beat}। {base.get('voice_line') or topic} এই ধাপটা মন দিয়ে দেখুন।"})
     out.append(dict(cta, seconds=per_scene))
-    return sync_scenes(repair_scenes(out), topic)
+    return sync_scenes(repair_scenes(out), topic, vtype, kind)
 def render_estimate(seconds, size="9:16"):
     """সৎ render হিসাব: free CPU-তে 1080p Remotion ধীর; chunk ছাড়া লম্বা ভিডিও ঘণ্টা লাগতে পারে।"""
     seconds = int(seconds)
@@ -446,7 +497,7 @@ def create_project(topic, kind="motion", vtype="tutorial", size="9:16", style="n
                    emotion="উৎসাহী", seconds=30, source="manual", voice_style="auto"):
     seconds = int(seconds) if int(seconds) in DURATION_OPTIONS else min(DURATION_OPTIONS, key=lambda x: abs(x-int(seconds)))
     script, scenes, used, attempts, fallback = generate(topic, kind, vtype, emotion, seconds)
-    scenes = expand_to_duration(scenes, topic, seconds, emotion)
+    scenes = expand_to_duration(scenes, topic, seconds, emotion, vtype, kind)
     script = " ".join(s["voice_line"] for s in scenes)
     st, style_reason = choose_style(topic, kind, vtype, emotion)  # manual style নয়, AI বাছে
     proj = {
@@ -619,9 +670,11 @@ def _fit_samples(samples, sr, seconds):
     return samples, note
 
 def build_project_audio(proj):
-    """Directed voice: clone (hook/CTA আগে, engine থাকলে) -> Gemini TTS ->
-    Google free TTS -> guide tone। প্রতিটা scene-এর আসল route generation
-    sheet-এ লেখা থাকে; clone না চললে সেটা লুকানো হয় না।"""
+    """Directed voice, v15 gate: clone (engine থাকলে) -> নির্দিষ্ট voice
+    (default Gemini TTS)। quota শেষ/route ব্যর্থ হলে থামবে — robotic
+    Google voice বা guide tone দিয়ে চুপচাপ finished video নয়। Google
+    free শুধু Settings-এ তাহসান নিজে বাছলে; guide tone শুধু test env
+    MOTION_ALLOW_GUIDE_VOICE=1 হলে।"""
     if not proj.get("voice_direction"):
         vd.direct_project(proj)
     outdir = BASE / "data" / "audio"; outdir.mkdir(parents=True, exist_ok=True)
@@ -635,21 +688,37 @@ def build_project_audio(proj):
     for i, s in enumerate(proj["scenes"]):
         d = s["voice_direction"]
         routes = []
-        if clone["engine_ready"] and (want_clone_all or s.get("type") in ("hook", "cta")):
+        clone_first = want_clone_all or s.get("type") in ("hook", "cta") \
+            or fixed_voice_route() == "clone"
+        if clone["engine_ready"] and clone_first:
             routes.append(("clone", lambda d=d: _clone_tts(d["spoken_text"], d)))
-        if real_tts_ok and os.environ.get("MOTION_DISABLE_REAL_TTS") != "1":
-            routes.append(("gemini/google-tts", lambda d=d: synth_speech(d["spoken_text"], d)))
-        samples, used_route, fit_note, errors = None, None, "", []
+        if real_tts_ok and os.environ.get("MOTION_DISABLE_REAL_TTS") != "1" \
+                and fixed_voice_route() != "clone":
+            routes.append(("fixed-voice", lambda d=d: synth_speech(
+                d["spoken_text"], d, allow_google_fallback=True)))
+        if clone["engine_ready"] and not clone_first:
+            # নির্দিষ্ট voice ব্যর্থ হলে নিজের clone-ই পরের পথ (robotic নয়)
+            routes.append(("clone", lambda d=d: _clone_tts(d["spoken_text"], d)))
+        samples, used_route, fit_note, errors, speech_seconds = None, None, "", [], None
         for name, fn in routes:
             try:
                 data, ctype, route = fn()
                 raw, sr = _decode_to_samples(data, ctype)
+                speech_seconds = round(len(raw) / float(sr), 3) if sr else None
                 samples, fit_note = _fit_samples(raw, sr, float(s["seconds"]))
                 used_route = route; break
             except Exception as e:
                 errors.append(f"{name}: {type(e).__name__}")
+        if samples is None and os.environ.get("MOTION_ALLOW_GUIDE_VOICE") != "1":
+            raise VoiceGateError(
+                f"Scene {i + 1}-এর নির্দিষ্ট voice পাওয়া যায়নি — video থামলো, "
+                "robotic/guide voice দিয়ে চুপচাপ বানানো হবে না। কারণ: "
+                + ("; ".join(errors) or
+                   ("লম্বা ভিডিও একবারে voice হয় না, chunk লাগবে" if not real_tts_ok
+                    else "voice route বন্ধ আছে"))
+                + "। quota reset হলে আবার চেষ্টা করো।")
         if samples is None:
-            # guide tone fallback (scene-এর direction rate/pitchসহ)
+            # guide tone শুধু test env-এ (উপরে gate)
             tmp = outdir / f"{proj['id']}-guide-{i}.wav"
             audio_engine.synth_guide_voice([s], tmp, pitch=profile["pitch"])
             raw, sr = vd.decode_wav_bytes(tmp.read_bytes())
@@ -657,6 +726,11 @@ def build_project_audio(proj):
             used_route = "guide-voice-fallback"
         if used_route == "clone-hook":
             clone_used += 1
+        import builtin_render as _br
+        caption = str(s.get("subtitle") or s.get("voice_line") or "")
+        s["word_timings"] = _br.word_timings(
+            caption, float(s["seconds"]), speech_seconds)
+        s["speech_seconds"] = speech_seconds
         all_samples.extend(samples)
         plan.append({"scene_id": s.get("id"), "start": round(t, 3),
                      "end": round(t + float(s["seconds"]), 3),
@@ -666,6 +740,8 @@ def build_project_audio(proj):
                      "pause_after": d["pause_after"], "emphasis": d["emphasis"],
                      "pronunciation": d["pronunciation"],
                      "route_used": used_route, "fit": fit_note, "errors": errors,
+                     "speech_seconds": speech_seconds,
+                     "word_timings": s.get("word_timings"),
                      "text": d["clean_text"]})
         t += float(s["seconds"])
         sheet = proj["voice_direction"]["generation_sheet"]
@@ -692,6 +768,7 @@ def build_project_audio(proj):
             "mixed_file": str(mixed), "seconds": round(total,2), "sync_plan": plan,
             "lipsync_frames": lips, "voice_route": ", ".join(routes_used),
             "clone_used_scenes": clone_used, "clone_status": clone,
+            "voice_plan": voice_route_plan(proj),
             "voice_direction_score": proj["voice_direction"]["score"],
             "honest_note": note}
 
@@ -757,11 +834,21 @@ def run_render_job(job_id):
             route = f"remotion (builtin ব্যর্থ: {be})"
             props = remotion_export(proj)
             _remotion_render(proj, audio, props, out_mp4)
+        q = quality.check_mp4(out_mp4, proj)  # v15 post-render gate
         with LOCK:
             proj["render"] = {"mp4": str(out_mp4), "size": proj["size"],
                               "bytes": out_mp4.stat().st_size, "at": now_str(),
-                              "route": route, "audio_note": audio["honest_note"]}
-            job["status"] = "তৈরি — MP4 download করা যাবে"; job["mp4"] = str(out_mp4)
+                              "route": route, "audio_note": audio["honest_note"],
+                              "voice_route": audio.get("voice_route"),
+                              "voice_plan": audio.get("voice_plan"),
+                              "quality": q}
+            job["quality"] = q
+            if q["pass"]:
+                job["status"] = "তৈরি — quality pass, MP4 download করা যাবে"
+            else:
+                job["status"] = ("তৈরি কিন্তু quality FAIL: "
+                                 + "; ".join(q["failures"]))
+            job["mp4"] = str(out_mp4)
             save_store(STORE)
     except Exception as e:
         with LOCK:
@@ -1456,29 +1543,56 @@ def _pcm_to_loud_wav(pcm, rate=24000):
     return buf.getvalue(), round(gain, 2)
 
 def _gemini_tts(text, direction=None):
-    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    # Render env-এ ভুল করে quote/spaceসহ key বসলে পরিষ্কার করে নাও
+    key = os.environ.get("GEMINI_API_KEY", "").strip().strip('"').strip("'").strip()
     if not key: raise ValueError("no gemini key")
-    model = os.environ.get("GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts")
     voice = os.environ.get("GEMINI_TTS_VOICE", "Kore")
     d = direction or {}
-    prompt = ("তুমি একজন পেশাদার বাংলা voiceover শিল্পী। নিচের লেখাটা স্পষ্ট, জোরে, "
-              f"{d.get('style_label','বন্ধুসুলভ')} ধাঁচে, {d.get('emotion','বন্ধুসুলভ')} emotion-এ বলো। "
-              f"গতি স্বাভাবিকের {d.get('rate',1.0)} গুণ, {d.get('contour','স্বাভাবিক ওঠানামা')}। "
-              + (f"এই শব্দগুলোতে জোর দাও: {', '.join(d.get('emphasis') or [])}। " if d.get("emphasis") else "")
-              + "সংখ্যা ও ইংরেজি নাম পরিষ্কার উচ্চারণে, রোবোটিক নয়, মানুষের মতো শ্বাস-বিরতিসহ: " + text)
-    d = _http_json(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-        {"contents": [{"parts": [{"text": prompt}]}],
-         "generationConfig": {"responseModalities": ["AUDIO"],
-           "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}}},
-        {"x-goog-api-key": key}, timeout=60)
-    part = d["candidates"][0]["content"]["parts"][0]["inlineData"]
-    pcm = base64.b64decode(part["data"])
-    rate = 24000
-    m = re.search(r"rate=(\d+)", part.get("mimeType", ""))
-    if m: rate = int(m.group(1))
-    wav, gain = _pcm_to_loud_wav(pcm, rate)
-    return wav, "audio/wav", f"gemini-tts gain={gain}"
+    # Script type অনুযায়ী delivery: instruction script-এর সাথেই Gemini TTS-এ যায়,
+    # যাতে professional মানের voice হয় (শুধু লেখা পড়া নয়)।
+    style_guide = {
+        "documentary": "গম্ভীর, ধীর, গভীর documentary narrator-এর মতো",
+        "news": "সংবাদ উপস্থাপকের মতো স্পষ্ট, আত্মবিশ্বাসী, পরিষ্কার উচ্চারণে",
+        "storyteller": "গল্পকারের মতো স্বাভাবিক, আবেগী, টানটান",
+        "podcast": "কাছের মানুষের সঙ্গে আড্ডার মতো স্বাভাবিক ওঠানামায়",
+        "tutorial": "বন্ধুর মতো প্রাণবন্ত, সহজ করে বোঝানোর ভঙ্গিতে",
+        "voiceover": "পেশাদার voiceover শিল্পীর মতো জোরালো ও স্পষ্ট",
+        "cartoon": "প্রাণবন্ত কার্টুন চরিত্রের মতো মজার টানে",
+    }.get(d.get("style", ""), "বন্ধুসুলভ, প্রাণবন্ত পেশাদার ভঙ্গিতে")
+    prompt = ("তুমি একজন পেশাদার বাংলা voiceover শিল্পী। নিচে 'SCRIPT:'-এর পরের লেখাটাই শুধু বলবে, "
+              "এই instruction নিজে পড়বে না। "
+              f"Delivery: {style_guide} ({d.get('style_label','বন্ধুসুলভ')} ধাঁচ), "
+              f"emotion {d.get('emotion','বন্ধুসুলভ')}, energy {d.get('energy','মাঝারি')}। "
+              f"গতি স্বাভাবিকের {d.get('rate',1.0)} গুণ (প্রায় {d.get('wpm_target',145)} শব্দ/মিনিট), "
+              f"pitch স্বাভাবিকের {d.get('pitch',1.0)} গুণ, সুরের ওঠানামা: {d.get('contour','স্বাভাবিক ওঠানামা')}। "
+              f"শুরুতে {d.get('pause_before',0.2)} সেকেন্ড, বাক্যের ফাঁকে স্বাভাবিক বিরতি, "
+              f"শেষে {d.get('pause_after',0.35)} সেকেন্ড বিরতি; {d.get('breath','ছোট বিরতিতে শ্বাস')}। "
+              + (f"এই শব্দগুলোতে স্পষ্ট জোর দাও: {', '.join(d.get('emphasis') or [])}। " if d.get("emphasis") else "")
+              + "সংখ্যা ও ইংরেজি নাম পরিষ্কার উচ্চারণে, কোনো জড়তা/তোতলানো/অকারণ ফাঁক নয়, "
+                "রোবোটিক নয় — মানুষের মতো fluent, আত্মবিশ্বাসী।\nSCRIPT: " + text)
+    # মূল voice Gemini AI Studio TTS; এক model quota/retire হলে পরের Gemini model
+    models = [os.environ.get("GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts"),
+              "gemini-3.1-flash-tts-preview",
+              "gemini-2.5-pro-preview-tts"]
+    last = None
+    for model in dict.fromkeys(models):
+        try:
+            d = _http_json(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                {"contents": [{"parts": [{"text": prompt}]}],
+                 "generationConfig": {"responseModalities": ["AUDIO"],
+                   "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}}},
+                {"x-goog-api-key": key}, timeout=60)
+            part = d["candidates"][0]["content"]["parts"][0]["inlineData"]
+            pcm = base64.b64decode(part["data"])
+            rate = 24000
+            m = re.search(r"rate=(\d+)", part.get("mimeType", ""))
+            if m: rate = int(m.group(1))
+            wav, gain = _pcm_to_loud_wav(pcm, rate)
+            return wav, "audio/wav", f"gemini-tts model={model} gain={gain}"
+        except Exception as e:
+            last = e
+    raise last
 
 def _google_tts(text, direction=None):
     # free, key লাগে না; লম্বা লেখা টুকরো করে জোড়া
@@ -1499,21 +1613,57 @@ def _google_tts(text, direction=None):
     if len(audio) < 500: raise ValueError("google tts empty")
     return audio, "audio/mpeg", "google-free-tts"
 
-def synth_speech(text, direction=None):
+LAST_TTS_ERRORS = []
+class VoiceGateError(RuntimeError):
+    """নির্দিষ্ট voice পাওয়া যায়নি — robotic fallback দিয়ে চুপচাপ এগোনো নয়।"""
+
+def fixed_voice_route():
+    """Settings-এ বেছে রাখা নির্দিষ্ট voice route (default Gemini TTS)।
+    'google-free' শুধু তাহসান নিজে বাছলেই; quota শেষে নিজে থেকে নয়।"""
+    route = str((STORE.get("settings") or {}).get("fixed_voice") or "gemini").lower()
+    return route if route in ("gemini", "google-free", "clone") else "gemini"
+
+def voice_route_plan(proj=None):
+    """Video তৈরির আগেই স্পষ্ট: কোন route-এ voice আসবে, ব্যর্থ হলে কী হবে।"""
+    route = fixed_voice_route()
+    clone = clone_engine_status()
+    return {"fixed_voice": route,
+            "route_label": {"gemini": "Gemini TTS (Google AI Studio)",
+                            "google-free": "Google free TTS (তুমি নিজে বেছেছো)",
+                            "clone": "তোমার clone voice"}[route],
+            "clone_engine_ready": clone["engine_ready"],
+            "on_failure": "থামবে — robotic Google voice দিয়ে চুপচাপ video হবে না; কারণ জানানো হবে"}
+
+def synth_speech(text, direction=None, allow_google_fallback=False):
     text = re.sub(r"[*#`_>]", "", str(text or "")).strip()[:900]
     if not text: raise ValueError("empty text")
     if direction is None:
         spoken, _ = vd.pronounce_text(text)
         text = spoken
     errors = []
-    for fn in (_gemini_tts, _google_tts):
+    route = fixed_voice_route()
+    if route == "google-free" and allow_google_fallback:
+        fns = (_google_tts,)  # তাহসান নিজে বেছেছে — তবেই
+    elif allow_google_fallback and os.environ.get("MOTION_ALLOW_GOOGLE_FALLBACK") == "1":
+        fns = (_gemini_tts, _google_tts)  # শুধু স্পষ্ট অনুমতি/env থাকলে
+    else:
+        fns = (_gemini_tts,)  # v15 gate: quota শেষ = থামো, robotic নয়
+    for fn in fns:
         if fn is _google_tts and os.environ.get("MOTION_DISABLE_GOOGLE_TTS") == "1":
             errors.append("_google_tts: disabled"); continue
         try:
-            return fn(text, direction)
+            out = fn(text, direction)
+            LAST_TTS_ERRORS[:] = errors
+            return out
         except Exception as e:
-            errors.append(f"{fn.__name__}: {type(e).__name__}")
-    raise RuntimeError("; ".join(errors))
+            # HTTP code দেখাও (key কখনো নয়) যাতে 401/404/429 আলাদা বোঝা যায়
+            code = getattr(e, "code", "")
+            errors.append(f"{fn.__name__}: {type(e).__name__} {code}".strip())
+    LAST_TTS_ERRORS[:] = errors
+    raise VoiceGateError(
+        "নির্দিষ্ট voice (Gemini TTS) পাওয়া যায়নি — robotic Google voice দিয়ে "
+        "চুপচাপ video বানানো হবে না। কারণ: " + "; ".join(errors) +
+        "। quota reset হলে আবার চেষ্টা করো, বা Settings-এ নিজে voice বদলাও।")
 
 # ---------- HTTP ----------
 class H(BaseHTTPRequestHandler):
@@ -1558,7 +1708,7 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"app": APP_NAME, "time_dhaka": now_str(),
                 "providers": provider_status(STORE["settings"]["provider_order"]),
                 "styles": len(STYLES), "projects": len(STORE["projects"]),
-                "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"]), "assistant": True, "assistant_defaults": _defaults(), "rules": RULES, "duration_options": DURATION_OPTIONS, "voice": {"recognition": "bn-BD", "spoken_reply_default": True, "tts": "clone-hook->gemini->google->native", "loud_normalized": True, "clone": clone_engine_status(), "voice_styles": list(vd.VOICE_STYLES)}, "instructions": {"stages": len(ins.STAGE_ORDER), "custom": len(_instr_store()["custom_instructions"]), "edited": list(_instr_store()["instruction_overrides"])}})
+                "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"]), "assistant": True, "assistant_defaults": _defaults(), "rules": RULES, "duration_options": DURATION_OPTIONS, "voice": {"recognition": "bn-BD", "spoken_reply_default": True, "tts": "নির্দিষ্ট voice gate: clone/Gemini; quota শেষে থামে, robotic নয়", "voice_plan": voice_route_plan(), "loud_normalized": True, "clone": clone_engine_status(), "voice_styles": list(vd.VOICE_STYLES)}, "storage": storage.backend().status(), "instructions": {"stages": len(ins.STAGE_ORDER), "custom": len(_instr_store()["custom_instructions"]), "edited": list(_instr_store()["instruction_overrides"])}})
         if path == "/api/topics":
             return self._send(200, {"topics": fetch_trending(),
                 "note": "Google Trends BD + Google News BD থেকে auto; আগের বিষয় repeat হবে না"})
@@ -1581,7 +1731,8 @@ class H(BaseHTTPRequestHandler):
             styles = sorted(STYLES, key=lambda s: order.index(s["id"]) if s["id"] in order else 99)
             return self._send(200, {"app": APP_NAME, "styles": styles, "sizes": list(SIZES),
                 "voices": VOICES, "musics": MUSICS, "emotions": EMOTIONS,
-                "video_types": VIDEO_TYPES, "layouts": LAYOUTS, "icons": ICONS, "duration_options": DURATION_OPTIONS,
+                "video_types": VIDEO_TYPES, "layouts": LAYOUTS, "icons": ICONS,
+                "templates": md.template_summaries(), "duration_options": DURATION_OPTIONS,
                 "providers": provider_status(STORE["settings"]["provider_order"]),
                 "voice_profiles": VOICE_PROFILES, "music_tracks": MUSIC_TRACKS,
                 "clone_slots": clone_status(), "clone": clone_engine_status(),
@@ -1713,6 +1864,7 @@ class H(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "sample খুব বড় (৩০MB-এর বেশি) — ছোট করে দাও"})
             manifest = vd.process_master_sample(
                 data, str(b.get("filename", "sample.wav")), VOICE_DIR)
+            sync_voice_metadata()
             return self._send(201, {"manifest": manifest, "clone": clone_engine_status(),
                                     "clone_slots": clone_status()})
         m = re.match(r"^/api/clone-samples/(\d+)$", path)
@@ -1731,13 +1883,18 @@ class H(BaseHTTPRequestHandler):
             for old in d.glob(f"slot-{idx}.*"):
                 old.unlink()
             (d / f"slot-{idx}.{ext}").write_bytes(data)
+            sync_voice_metadata()
             return self._send(201, {"clone_slots": clone_status(), "clone": clone_engine_status()})
         m = re.match(r"^/api/projects/([\w-]+)/audio$", path)
         if m:
             p = next((x for x in STORE["projects"] if x["id"] == m.group(1)), None)
             if not p:
                 return self._send(404, {"error": "project নেই"})
-            audio = build_project_audio(p)
+            try:
+                audio = build_project_audio(p)
+            except VoiceGateError as e:
+                return self._send(503, {"error": str(e),
+                                        "voice_plan": voice_route_plan(p)})
             with LOCK:
                 p["audio"] = {k: audio[k] for k in ("seconds", "sync_plan", "voice_route", "honest_note", "clone_used_scenes")}
                 save_store(STORE)
@@ -1799,7 +1956,7 @@ class H(BaseHTTPRequestHandler):
                     audio, ctype, route = synth_speech(direction["spoken_text"], direction)
                 else:
                     audio, ctype, route = synth_speech(b.get("text", ""))
-                return self._send(200, audio, ctype, {"X-Voice-Route": route})
+                return self._send(200, audio, ctype, {"X-Voice-Route": route, "X-Voice-Errors": "; ".join(LAST_TTS_ERRORS)[:200]})
             except Exception as e:
                 return self._send(503, {"error": "server voice হয়নি, ফোনের voice চলবে", "detail": str(e)[:200]})
         if path == "/api/assistant":
@@ -1813,6 +1970,8 @@ class H(BaseHTTPRequestHandler):
                 for k in ("provider_order", "style_order", "section_order"):
                     if isinstance(b.get(k), list) and b[k]:
                         STORE["settings"][k] = [str(x) for x in b[k]]
+                if b.get("fixed_voice") in ("gemini", "google-free", "clone"):
+                    STORE["settings"]["fixed_voice"] = b["fixed_voice"]
                 save_store(STORE)
             return self._send(200, {"settings": STORE["settings"],
                                     "providers": provider_status(STORE["settings"]["provider_order"])})
@@ -1853,6 +2012,7 @@ class H(BaseHTTPRequestHandler):
                 for f in list(d.glob("master.*")) + list(d.glob("slot-*.*")) + [d / "manifest.json"]:
                     if f.exists():
                         f.unlink(); removed += 1
+            sync_voice_metadata()
             return self._send(200, {"deleted": removed, "clone": clone_engine_status(),
                                     "clone_slots": clone_status()})
         m = re.match(r"^/api/(projects|triggers|queue|publish_queue)/([\w-]+)$", path)
@@ -1867,5 +2027,5 @@ class H(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8765"))
     threading.Thread(target=scheduler, daemon=True).start()
-    print(f"{APP_NAME} চলছে: http://127.0.0.1:{port}  (data: {DATA_FILE})")
+    print(f"{APP_NAME} চলছে: http://127.0.0.1:{port}  (db: {storage.db_path()})")
     ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()

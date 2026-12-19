@@ -34,3 +34,10 @@
 - [ ] start/end ফাঁকহীন?
 
 **ব্যর্থ হলে:** Sync ভাঙলে auto-repair (icon/layout বদল); তবু না মিললে scene আবার সাজাও।
+
+10. Design v14: ১০টা template থেকে scene type অনুযায়ী app নিজে বাছে
+    (warning=news-red, cta=sunset-promo/cartoon-bright,
+    documentary=documentary-warm, news=news-red,
+    tutorial=purple-tech/clean-light); পরপর একই template নয়।
+11. Icon v14: ৪৫টা vector icon, voice_line-এর keyword অনুযায়ী
+    auto-detect; পরপর একই icon/layout নয় (chart/phone/text বৈচিত্র্য)।

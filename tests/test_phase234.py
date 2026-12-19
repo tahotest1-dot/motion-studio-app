@@ -52,7 +52,8 @@ def main():
 
     # --- server ---
     data = tmp / "store.json"
-    env = {**os.environ, "PORT": PORT, "MOTION_DATA": str(data)}
+    env = {**os.environ, "PORT": PORT, "MOTION_DATA": str(data),
+           "MOTION_ALLOW_GUIDE_VOICE": "1"}  # v15: test-only, আসল app-এ guide voice gate-এ আটকায়
     for k in ("GEMINI_API_KEY","GROQ_API_KEY","OPENROUTER_API_KEY","ZAI_API_KEY",
               "CLOUDFLARE_API_TOKEN","CLOUDFLARE_ACCOUNT_ID"):
         env.pop(k, None)
