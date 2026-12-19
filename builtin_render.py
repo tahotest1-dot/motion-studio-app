@@ -94,6 +94,17 @@ def _wrap(draw, text, font, max_w):
     return lines
 
 
+# ---------- v16 font floor: মোবাইলে পড়া যায় এমন সর্বনিম্ন মাপ ----------
+# 540px চওড়া canvas-এর floor; অন্য size-এ প্রস্থের অনুপাতে scale হয়।
+# Canvas ফোনের পুরো প্রস্থে (~360-400 CSS px) দেখালে 540-এর 20px ≈
+# 13-15 CSS px — subtitle-এর জন্য এটাই পড়ার নিচের সীমা। এর নিচে font
+# নামবে না; লেখা তাতেও বাক্সে না ধরলে scene ভাগ হবে (নিচে split)।
+FONT_FLOORS_540 = {"title": 30, "subtitle": 20, "sub": 19, "kicker": 18}
+
+def font_floor(kind, W=540):
+    return max(12, int(round(FONT_FLOORS_540[kind] * W / 540.0)))
+
+
 # ---------- v15 typography gate: raqm shaping + overflow auto-shrink ----------
 def raqm_available():
     """libraqm থাকলে যুক্তাক্ষর/মাত্রা shaping ঠিক হয়। না থাকলে সৎভাবে
@@ -121,10 +132,12 @@ def shaping_check(texts=("ক্ষত্রিয়", "স্ত্রী", "�
             "note": ("raqm shaping চালু, যুক্তাক্ষর ligature হচ্ছে" if ok else
                      "raqm নেই/ shaping প্রমাণ হয়নি — typography নিখুঁত দাবি নয়")}
 
-def fit_text(draw, text, base_size, max_w, max_lines, bold=True, min_size=15):
-    """লেখা box-এ না ধরলে font ছোট করে wrap করো; শব্দ কখনো কাটা নয়।
-    ফেরত: (font, lines, overflow) — overflow True মানে min size-এও
-    max_lines ছাড়িয়েছে (তখন সব line-ই আঁকা হবে, হারাবে না)।"""
+def fit_text(draw, text, base_size, max_w, max_lines, bold=True, min_size=20):
+    """লেখা box-এ না ধরলে font ছোট করে wrap করো, কিন্তু min_size
+    (font floor)-এর নিচে কখনো নয়; শব্দ কখনো কাটা নয়।
+    ফেরত: (font, lines, overflow) — overflow True মানে floor-এও
+    বাক্সে ধরেনি; তখন scene ভাগ করাই নিয়ম (split_scenes_for_readability),
+    font আরও ছোট করা নয়।"""
     size = int(base_size)
     while True:
         font = _font(size, bold=bold)
@@ -169,6 +182,186 @@ def spoken_count(timings, t_in):
         else:
             break
     return n
+
+
+# ---------- v16 scene split: floor-এও না ধরলে scene ভাগ, font নয় ----------
+def _text_specs(scene, W):
+    """_scene_frame-এর বাক্সগুলোর হুবহু মাপ — split-এর সিদ্ধান্ত আর
+    আঁকার মাপ যেন কখনো আলাদা না হয়।"""
+    margin = int(W * 0.08)
+    return {
+        "title": {"text": str(scene.get("title") or ""),
+                  "base": int(W * 0.088), "max_w": W - 2 * margin,
+                  "max_lines": 3, "floor": font_floor("title", W),
+                  "bold": True},
+        "sub": {"text": str(scene.get("sub") or ""),
+                "base": max(19, W // 25), "max_w": W - 2 * margin,
+                "max_lines": 2, "floor": font_floor("sub", W),
+                "bold": False},
+        "subtitle": {"text": str(scene.get("subtitle")
+                                 or scene.get("voice_line") or ""),
+                     "base": max(20, W // 24),
+                     "max_w": W - 2 * margin - 28,
+                     "max_lines": 3, "floor": font_floor("subtitle", W),
+                     "bold": True},
+        "kicker": {"text": _clean_kicker(scene),
+                   "base": max(19, W // 24),
+                   "max_w": W - 2 * margin - 40,
+                   "max_lines": 1, "floor": font_floor("kicker", W),
+                   "bold": True},
+    }
+
+def _fits_at_floor(draw, text, spec):
+    """floor মাপে বাক্সে ধরে কিনা। একটানা এক শব্দ বাক্সের চেয়ে চওড়া
+    হলে False — শব্দ/যুক্তাক্ষর মাঝখানে কাটা হবে না, সেটা আলাদা সীমা।"""
+    if not str(text).strip():
+        return True
+    font = _font(spec["floor"], bold=spec["bold"])
+    lines = _wrap(draw, text, font, spec["max_w"])
+    return (len(lines) <= spec["max_lines"]
+            and all(_text_w(draw, ln, font) <= spec["max_w"] for ln in lines))
+
+def _greedy_chunks(draw, text, spec):
+    """শব্দের সীমানায় ভাগ: যত শব্দ floor-এ বাক্সে ধরে তত এক chunk।
+    শব্দ কখনো ভাঙে না, তাই যুক্তাক্ষরও অক্ষত।"""
+    words = str(text or "").split()
+    if not words:
+        return [""]
+    chunks, cur = [], []
+    for w in words:
+        trial = " ".join(cur + [w])
+        if cur and not _fits_at_floor(draw, trial, spec):
+            chunks.append(" ".join(cur)); cur = [w]
+        else:
+            cur.append(w)
+    if cur:
+        chunks.append(" ".join(cur))
+    return chunks
+
+def _balanced_chunks(text, parts):
+    """শব্দগুলো parts ভাগে ওজন (দৈর্ঘ্য) মিলিয়ে ভাগ — voice timing-এর
+    সঙ্গে তাল রাখতে। প্রতিটা ভাগে অন্তত এক শব্দ (parts <= শব্দসংখ্যা)।"""
+    words = str(text or "").split()
+    if parts <= 1 or not words:
+        return [" ".join(words)] * max(1, parts) if not words else [" ".join(words)]
+    parts = min(parts, len(words))
+    weights = [max(1, len(w.strip("।,.!?;:"))) for w in words]
+    total = float(sum(weights))
+    chunks, cur, cur_w = [], [], 0.0
+    for i, (w, wt) in enumerate(zip(words, weights)):
+        left_parts = parts - len(chunks)
+        left_words = len(words) - i
+        if (cur and left_parts > 1 and left_words > left_parts - 1
+                and cur_w + wt / 2 > total / parts):
+            chunks.append(" ".join(cur)); cur, cur_w = [], 0.0
+        cur.append(w); cur_w += wt
+    if cur:
+        chunks.append(" ".join(cur))
+    while len(chunks) < parts:      # নিরাপত্তা: খালি ভাগ নয়, শেষটা ভাগ করো
+        last = chunks[-1].split()
+        if len(last) < 2:
+            break
+        chunks[-1] = " ".join(last[:-1]); chunks.append(last[-1])
+    return chunks
+
+def split_scene_for_readability(scene, size_key="9:16"):
+    """এক scene -> এক বা একাধিক scene। নিয়ম:
+    - কোনো লেখা font floor-এও বাক্সে না ধরলে scene ভাগ হয়; font
+      floor-এর নিচে নামে না, শব্দ হারায় না, যুক্তাক্ষর ভাঙে না।
+    - যে লেখা এক ভাগেই ধরে (যেমন ছোট title, লম্বা subtitle) সেটা
+      প্রতি ভাগে একই থাকে — দর্শক প্রসঙ্গ হারায় না।
+    - seconds আর speech_seconds শব্দের ওজনে ভাগ হয়, যোগফল হুবহু
+      আগেরটাই — তৈরি audio-র সঙ্গে sync নষ্ট হয় না। word_timings
+      প্রতি ভাগে নতুন করে (ভাগের শুরু থেকে) হিসাব হয়।
+    - একটানা এক শব্দই বাক্সের চেয়ে চওড়া হলে ভাগে লাভ নেই; তখন
+      scene একটাই থাকে, শব্দ কাটা হয় না (সৎ সীমা)।"""
+    import copy
+    from PIL import Image, ImageDraw
+    W, _H = SIZES.get(size_key, (540, 960))
+    draw = ImageDraw.Draw(Image.new("RGB", (8, 8)))
+    specs = _text_specs(scene, W)
+    greedy = {k: _greedy_chunks(draw, s["text"], s)
+              for k, s in specs.items()}
+    parts = max(len(v) for v in greedy.values())
+    if parts <= 1:
+        return [scene]
+    # ভাগের লেখা: greedy ভাগই parts হলে সেটাই; এক ভাগে ধরলে repeat;
+    # মাঝখানে হলে balanced। Balanced ভাগ floor-এ না ধরলে parts বাড়াও।
+    while True:
+        fields = {}
+        ok = True
+        for k, spec in specs.items():
+            if len(greedy[k]) == parts:
+                fields[k] = greedy[k]
+            elif len(greedy[k]) == 1 and k != "subtitle":
+                fields[k] = greedy[k] * parts
+            else:
+                fields[k] = _balanced_chunks(spec["text"], parts)
+                if len(fields[k]) < parts:
+                    # subtitle শব্দ repeat নয় (বলা কথা দুবার দেখাবে না);
+                    # title/sub/kicker repeat হলে প্রসঙ্গ থাকে।
+                    pad = "" if k == "subtitle" else fields[k][-1]
+                    fields[k] += [pad] * (parts - len(fields[k]))
+            if any(not _fits_at_floor(draw, c, spec) for c in fields[k]):
+                # এক শব্দই বাক্স ছাড়ালে parts বাড়িয়ে লাভ নেই
+                single = any(len(c.split()) == 1
+                             and not _fits_at_floor(draw, c, spec)
+                             for c in fields[k])
+                if not single:
+                    ok = False
+        if ok or parts >= 64:
+            break
+        parts += 1
+    # সময় ভাগ: subtitle/voice শব্দের ওজন, না থাকলে title, না হলে সমান
+    timing_text = specs["subtitle"]["text"] or specs["title"]["text"]
+    timing_chunks = (fields["subtitle"] if specs["subtitle"]["text"]
+                     else fields["title"])
+    weights = []
+    for c in timing_chunks:
+        wt = word_timings(c, 1.0)
+        weights.append(sum(x["end"] - x["start"] for x in wt) or 1.0)
+    if not timing_text.strip():
+        weights = [1.0] * parts
+    total_w = sum(weights) or 1.0
+    seconds = float(scene.get("seconds", 5) or 5)
+    speech = scene.get("speech_seconds")
+    speech = seconds if speech is None else max(0.0, min(seconds, float(speech)))
+    out, used_s, used_sp = [], 0.0, 0.0
+    for i in range(parts):
+        sub = copy.deepcopy(scene)
+        if i == parts - 1:
+            dur = round(seconds - used_s, 3)
+            sp = round(speech - used_sp, 3)
+        else:
+            dur = round(seconds * weights[i] / total_w, 3)
+            sp = round(speech * weights[i] / total_w, 3)
+            used_s += dur; used_sp += sp
+        sub["seconds"] = max(0.1, dur)
+        sub["speech_seconds"] = max(0.0, min(sub["seconds"], sp))
+        sub["title"] = fields["title"][i]
+        sub["sub"] = fields["sub"][i]
+        sub["kicker"] = fields["kicker"][i]
+        # voice_line/subtitle: যে field-এ আসল লেখা ছিল সেটাই ভাগ হয়;
+        # দুটোই থাকলে দুটোই একই ভাগ মেনে চলে (শব্দ হারায় না)।
+        if str(scene.get("voice_line") or "").strip():
+            vl = (fields["subtitle"] if not str(scene.get("subtitle") or "").strip()
+                  else _balanced_chunks(scene["voice_line"], parts))
+            sub["voice_line"] = vl[i] if i < len(vl) else ""
+        if str(scene.get("subtitle") or "").strip():
+            sub["subtitle"] = fields["subtitle"][i]
+        caption = sub.get("subtitle") or sub.get("voice_line") or ""
+        sub["word_timings"] = word_timings(caption, sub["seconds"],
+                                           sub["speech_seconds"])
+        sub["split_index"] = i
+        sub["split_parts"] = parts
+        out.append(sub)
+    return out
+
+def split_scenes_for_readability(scenes, size_key="9:16"):
+    out = []
+    for scene in scenes or []:
+        out.extend(split_scene_for_readability(scene, size_key))
+    return out
 
 
 # ---------- easing ----------
@@ -700,7 +893,7 @@ def _chart_bars(d, tpl, W, H, t_in, y_top):
 def _kinetic_title(d, title, tpl, W, H, t_in, dur, y_frac=0.335):
     margin = int(W * 0.08)
     tf, lines, _overflow = fit_text(d, title, int(W * 0.088),
-                                    W - 2 * margin, max_lines=3, min_size=20)
+                                    W - 2 * margin, max_lines=3, min_size=font_floor("title", W))
     base_size = tf.size
     words = [ln.split() for ln in lines]
     total_words = sum(len(w) for w in words) or 1
@@ -753,7 +946,7 @@ def _clean_kicker(scene):
     k = re.sub(r"(ধাপ|অধ্যায়|পৃষ্ঠা)\s*[·\-–—:]?", "", k)
     k = re.sub(r"\s+", " ", k).strip(" ·-–—:।")
     if k:
-        return k[:60]
+        return k  # কাটা নয়: লম্বা হলে scene split ভাগ করে দেবে
     return {"hook": "শুরু করা যাক", "warning": "সতর্ক থাকুন",
             "cta": "শেষ কথা", "step": "এবার দেখুন"}.get(
                 str(scene.get("type") or ""), "দেখুন")
@@ -772,7 +965,7 @@ def _scene_frame(scene, idx, total, size_key, t_in, dur, elapsed, total_dur, tpl
     # kicker-এ সংখ্যা থাকলেও (ধাপ ১, 1/6) সরিয়ে অর্থবহ লেখা রাখা হয়।
     kicker = _clean_kicker(scene)
     kf, _klines, _kov = fit_text(d, kicker, max(19, W // 24),
-                                 W - 2 * margin - 40, max_lines=1, min_size=14)
+                                 W - 2 * margin - 40, max_lines=1, min_size=font_floor("kicker", W))
     kw = _text_w(d, kicker, kf) + 40
     kp = _ease_out_back(t_in / 0.4)
     kx = margin - (1 - kp) * (kw + margin)
@@ -798,7 +991,7 @@ def _scene_frame(scene, idx, total, size_key, t_in, dur, elapsed, total_dur, tpl
         if sp > 0:
             sf, sub_lines, _sov = fit_text(d, sub, max(19, W // 25),
                                            W - 2 * margin, max_lines=2,
-                                           bold=False, min_size=14)
+                                           bold=False, min_size=font_floor("sub", W))
             sy = y + 16 + (1 - sp) * 30
             for ln in sub_lines:
                 _draw_text(d, ((W - _text_w(d, ln, sf)) / 2, sy), ln, sf,
@@ -810,7 +1003,7 @@ def _scene_frame(scene, idx, total, size_key, t_in, dur, elapsed, total_dur, tpl
     if line:
         bf, blines, _bov = fit_text(d, line, max(20, W // 24),
                                     W - 2 * margin - 28, max_lines=3,
-                                    min_size=15)
+                                    min_size=font_floor("subtitle", W))
         timings = scene.get("word_timings") or word_timings(line, dur)
         spoken_now = spoken_count(timings, t_in)
         if len(blines) > 3:
@@ -893,6 +1086,9 @@ def render_mp4(project, audio_file, out_mp4, fps=24):
     if not scenes:
         raise RuntimeError("scene নেই")
     size_key = project.get("size", "9:16")
+    # v16: font floor-এও লেখা না ধরলে scene ভাগ (মোট সময় একই থাকে,
+    # তাই তৈরি audio sync অটুট); font floor-এর নিচে নামে না।
+    scenes = split_scenes_for_readability(scenes, size_key)
     W, H = SIZES.get(size_key, (540, 960))
     total_dur = sum(float(s.get("seconds", 5)) for s in scenes)
     # template: scene-এ থাকলে সেটা, না হলে app নিজে বাছে (পরপর একই নয়)

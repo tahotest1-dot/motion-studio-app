@@ -25,8 +25,10 @@ import voice_direction as vd
 import instructions as ins
 import motion_design as md  # v14: ১০ template + ৪৫ icon + মিথ্যা দাবির gate
 import quality  # v15: render-পরের quality gate
-import storage  # v15: SQLite storage layer (stdlib, Postgres-এ যাওয়ার পথ খোলা)
+import storage  # v16: DATABASE_URL থাকলে Postgres, না হলে SQLite
+import queue_engine as qe  # v16: queue retry/DLQ/alert (একটা আটকালে বাকি চলবে)
 LOCK = threading.Lock()
+RENDER_LOCK = threading.Lock()  # free server: একটা করে render, parallel নয়
 CLONE_SLOTS = vd.CLONE_SLOTS  # v9: ৮টা emotion/style reference (এক বড় sample থেকে ভাগ)
 VOICE_DIR = Path(os.environ.get("MOTION_VOICE_DIR", BASE / "data" / "voice-samples"))
 
@@ -669,8 +671,74 @@ def _fit_samples(samples, sr, seconds):
         samples = samples + [0.0] * (want - len(samples)); note = "শেষে স্বাভাবিক বিরতি"
     return samples, note
 
+WHOLE_SCRIPT_MAX_CHARS = 3000  # এক Gemini TTS request-এ নিরাপদ সীমা
+
+def _whole_script_voice(proj):
+    """v16: পুরো script এক request-এ Gemini TTS (scene ধরে ধরে নয়)।
+    quota বাঁচে, গলার ধারাবাহিকতা থাকে। লম্বা script হলে সবচেয়ে কম
+    সংখ্যক group-এ ভাগ হয় (প্রতি group এক request)। আসল audio duration
+    মেপে scene অনুযায়ী সময় ভাগ হয় (লেখার দৈর্ঘ্যের ওজনে)।
+    ব্যর্থ হলে VoiceGateError — scene ধরে retry করে quota পোড়ানো নয়,
+    robotic fallback-ও নয়।
+    ফেরত: (per-scene [(samples, route, fit_note, speech_seconds)], requests)"""
+    scenes = proj["scenes"]
+    groups, cur, cur_len = [], [], 0
+    for i, s in enumerate(scenes):
+        text = s["voice_direction"]["spoken_text"]
+        if cur and cur_len + len(text) > WHOLE_SCRIPT_MAX_CHARS:
+            groups.append(cur); cur, cur_len = [], 0
+        cur.append(i); cur_len += len(text) + 1
+    if cur:
+        groups.append(cur)
+    out = [None] * len(scenes)
+    for group in groups:
+        texts = [scenes[i]["voice_direction"]["spoken_text"] for i in group]
+        direction = dict(scenes[group[0]]["voice_direction"])
+        direction["scene_emotions"] = [
+            scenes[i]["voice_direction"].get("emotion", "বন্ধুসুলভ")
+            for i in group]
+        emphasis = []
+        for i in group:
+            for w in scenes[i]["voice_direction"].get("emphasis") or []:
+                if w not in emphasis:
+                    emphasis.append(w)
+        direction["emphasis"] = emphasis
+        try:
+            data, ctype, route = synth_speech(
+                "\n".join(texts), direction, allow_google_fallback=True,
+                max_chars=WHOLE_SCRIPT_MAX_CHARS + 500)
+            raw, sr = _decode_to_samples(data, ctype)
+        except Exception as e:
+            raise VoiceGateError(
+                "পুরো script-এর নির্দিষ্ট voice পাওয়া যায়নি — video থামলো, "
+                "robotic/guide voice দিয়ে চুপচাপ বানানো হবে না। কারণ: "
+                f"{type(e).__name__} {getattr(e, 'code', '')}".strip()
+                + "। quota reset হলে আবার চেষ্টা করো।")
+        if not raw or not sr:
+            raise VoiceGateError(
+                "পুরো script-এর voice খালি এসেছে — video থামলো, "
+                "robotic fallback নয়। quota reset হলে আবার চেষ্টা করো।")
+        # আসল duration মেপে scene-ভাগ: লেখার দৈর্ঘ্যের ওজনে সীমানা
+        weights = [len(t) + 10 for t in texts]
+        total_w = float(sum(weights))
+        bounds, acc = [0], 0.0
+        for w in weights[:-1]:
+            acc += w
+            bounds.append(int(len(raw) * acc / total_w))
+        bounds.append(len(raw))
+        for j, i in enumerate(group):
+            seg = raw[bounds[j]:bounds[j + 1]]
+            speech_seconds = round(len(seg) / float(sr), 3)
+            samples, fit_note = _fit_samples(
+                seg, sr, float(scenes[i]["seconds"]))
+            out[i] = (samples, route + " whole-script",
+                      fit_note + "; পুরো script এক request-এ voice, "
+                      "আসল duration মেপে scene-ভাগ", speech_seconds)
+    return out, len(groups)
+
 def build_project_audio(proj):
-    """Directed voice, v15 gate: clone (engine থাকলে) -> নির্দিষ্ট voice
+    """Directed voice, v15 gate + v16 whole-script: clone (engine থাকলে)
+    scene ধরে; না হলে পুরো script এক request-এ নির্দিষ্ট voice
     (default Gemini TTS)। quota শেষ/route ব্যর্থ হলে থামবে — robotic
     Google voice বা guide tone দিয়ে চুপচাপ finished video নয়। Google
     free শুধু Settings-এ তাহসান নিজে বাছলে; guide tone শুধু test env
@@ -685,8 +753,43 @@ def build_project_audio(proj):
     real_tts_ok = total <= 180 and len(proj["scenes"]) <= 24
     all_samples, plan, t = [], [], 0.0
     clone_used = 0
+    # v16: clone engine না থাকলে পুরো script এক request-এ (quota বাঁচে,
+    # ধারাবাহিকতা থাকে)। clone থাকলে আগের scene-পথ (hook/CTA clone আগে)।
+    whole, voice_requests = None, 0
+    if real_tts_ok and not clone["engine_ready"] \
+            and fixed_voice_route() != "clone" \
+            and os.environ.get("MOTION_DISABLE_REAL_TTS") != "1" \
+            and os.environ.get("MOTION_ALLOW_GUIDE_VOICE") != "1":
+        whole, voice_requests = _whole_script_voice(proj)
     for i, s in enumerate(proj["scenes"]):
         d = s["voice_direction"]
+        if whole is not None:
+            samples, used_route, fit_note, speech_seconds = whole[i]
+            errors = []
+            import builtin_render as _br
+            caption = str(s.get("subtitle") or s.get("voice_line") or "")
+            s["word_timings"] = _br.word_timings(
+                caption, float(s["seconds"]), speech_seconds)
+            s["speech_seconds"] = speech_seconds
+            all_samples.extend(samples)
+            plan.append({"scene_id": s.get("id"), "start": round(t, 3),
+                         "end": round(t + float(s["seconds"]), 3),
+                         "emotion": d["emotion"], "style": d["style"],
+                         "reference_slot": d["reference_slot"],
+                         "rate": d["rate"], "pitch": d["pitch"],
+                         "pause_after": d["pause_after"],
+                         "emphasis": d["emphasis"],
+                         "pronunciation": d["pronunciation"],
+                         "route_used": used_route, "fit": fit_note,
+                         "errors": errors,
+                         "speech_seconds": speech_seconds,
+                         "word_timings": s.get("word_timings"),
+                         "text": d["clean_text"]})
+            t += float(s["seconds"])
+            sheet = proj["voice_direction"]["generation_sheet"]
+            if i < len(sheet):
+                sheet[i]["route_used"] = used_route
+            continue
         routes = []
         clone_first = want_clone_all or s.get("type") in ("hook", "cta") \
             or fixed_voice_route() == "clone"
@@ -764,8 +867,12 @@ def build_project_audio(proj):
         note = "Clone engine আছে কিন্তু এই build-এ clone route সফল হয়নি; directed fallback চলেছে।"
     if not real_tts_ok:
         note += " লম্বা ভিডিওর voice chunk ধরে বানাতে হবে (একবারে নয়)।"
+    if whole is not None:
+        note += (f" পুরো script {voice_requests} request-এ voice হয়েছে "
+                 f"({len(plan)} scene-এর জন্য আলাদা আলাদা নয়)।")
     return {"voice_file": str(voice_path), "music_file": str(music_path),
             "mixed_file": str(mixed), "seconds": round(total,2), "sync_plan": plan,
+            "voice_requests": voice_requests,
             "lipsync_frames": lips, "voice_route": ", ".join(routes_used),
             "clone_used_scenes": clone_used, "clone_status": clone,
             "voice_plan": voice_route_plan(proj),
@@ -811,48 +918,103 @@ REMOTION_DIR = Path(os.environ.get("REMOTION_DIR", BASE.parent / "remotion-templ
 COMP_BY_SIZE = {"9:16": "Short", "16:9": "Long", "1:1": "Square", "4:5": "Portrait45"}
 
 def run_render_job(job_id):
-    """Queue job চালাও: audio build -> props -> Remotion render -> MP4 project-এ জোড়া।"""
-    with LOCK:
-        job = next((q for q in STORE["queue"] if q["id"] == job_id), None)
-        proj = next((x for x in STORE["projects"] if job and x["id"] == job["project_id"]), None)
-        if not job or not proj:
-            return
-        job["status"] = "render চলছে…"; save_store(STORE)
-    try:
-        audio = build_project_audio(proj)
-        rdir = BASE / "data" / "renders"; rdir.mkdir(parents=True, exist_ok=True)
-        out_mp4 = rdir / f"{proj['id']}.mp4"
-        # v11 fix: app-এর ভিতরের renderer-ই প্রধান পথ। আগে শুধু Remotion ছিল,
-        # live Render server-এ remotion-template/node নেই বলে MP4 কখনোই হতো না।
+    """Queue job একবার চালাও (একটা করে, RENDER_LOCK): audio -> render -> MP4।
+
+    ব্যর্থ হলে queue_engine-এর নিয়ম: transient হলে সর্বোচ্চ ৩বার চেষ্টা
+    (অপেক্ষা বাড়ে, অপেক্ষার সময় lock ছাড়া — বাকি queue চলবে);
+    ৩বারের পর/শক্ত ব্যর্থতায় (quota/login) DLQ + alert, পরের item চলবে।
+    """
+    with RENDER_LOCK:
+        with LOCK:
+            job = next((q for q in STORE["queue"] if q["id"] == job_id), None)
+            proj = next((x for x in STORE["projects"] if job and x["id"] == job["project_id"]), None)
+            if not job or not proj or job.get("state") in ("done", "dlq", "running"):
+                return
+            job["state"] = "running"
+            job["status"] = "render চলছে…"; save_store(STORE)
         try:
-            import builtin_render
-            builtin_render.render_mp4(proj, audio["mixed_file"], out_mp4)
-            route = "builtin (Pillow+ffmpeg)"
-        except Exception as be:
-            if not (REMOTION_DIR / "package.json").exists():
-                raise RuntimeError(f"builtin render ব্যর্থ: {be}")
-            route = f"remotion (builtin ব্যর্থ: {be})"
-            props = remotion_export(proj)
-            _remotion_render(proj, audio, props, out_mp4)
-        q = quality.check_mp4(out_mp4, proj)  # v15 post-render gate
-        with LOCK:
-            proj["render"] = {"mp4": str(out_mp4), "size": proj["size"],
-                              "bytes": out_mp4.stat().st_size, "at": now_str(),
-                              "route": route, "audio_note": audio["honest_note"],
-                              "voice_route": audio.get("voice_route"),
-                              "voice_plan": audio.get("voice_plan"),
-                              "quality": q}
-            job["quality"] = q
-            if q["pass"]:
-                job["status"] = "তৈরি — quality pass, MP4 download করা যাবে"
-            else:
-                job["status"] = ("তৈরি কিন্তু quality FAIL: "
-                                 + "; ".join(q["failures"]))
-            job["mp4"] = str(out_mp4)
-            save_store(STORE)
-    except Exception as e:
-        with LOCK:
-            job["status"] = f"render ব্যর্থ: {e} — আবার চেষ্টা করা যাবে"; save_store(STORE)
+            audio = build_project_audio(proj)
+            rdir = BASE / "data" / "renders"; rdir.mkdir(parents=True, exist_ok=True)
+            out_mp4 = rdir / f"{proj['id']}.mp4"
+            # v11 fix: app-এর ভিতরের renderer-ই প্রধান পথ। আগে শুধু Remotion ছিল,
+            # live Render server-এ remotion-template/node নেই বলে MP4 কখনোই হতো না।
+            try:
+                import builtin_render
+                builtin_render.render_mp4(proj, audio["mixed_file"], out_mp4)
+                route = "builtin (Pillow+ffmpeg)"
+            except Exception as be:
+                if not (REMOTION_DIR / "package.json").exists():
+                    raise RuntimeError(f"builtin render ব্যর্থ: {be}")
+                route = f"remotion (builtin ব্যর্থ: {be})"
+                props = remotion_export(proj)
+                _remotion_render(proj, audio, props, out_mp4)
+            q = quality.check_mp4(out_mp4, proj)  # v15 post-render gate
+            with LOCK:
+                proj["render"] = {"mp4": str(out_mp4), "size": proj["size"],
+                                  "bytes": out_mp4.stat().st_size, "at": now_str(),
+                                  "route": route, "audio_note": audio["honest_note"],
+                                  "voice_route": audio.get("voice_route"),
+                                  "voice_plan": audio.get("voice_plan"),
+                                  "quality": q}
+                job["quality"] = q
+                job["mp4"] = str(out_mp4)
+                if q["pass"]:
+                    qe.apply_success(job)
+                    job["status"] = "তৈরি — quality pass, MP4 download করা যাবে"
+                else:
+                    # quality FAIL: একই render আবার করে লাভ নেই — DLQ + alert
+                    job["state"] = "dlq"; job["alert"] = True
+                    job["alert_reason"] = "quality FAIL: " + "; ".join(q["failures"])
+                    job["last_error"] = job["alert_reason"]
+                    job["status"] = "তৈরি কিন্তু " + job["alert_reason"]
+                save_store(STORE)
+        except Exception as e:
+            with LOCK:
+                qe.apply_failure(job, e)
+                if job["state"] == "retry_wait":
+                    job["status"] = (f"render ব্যর্থ (চেষ্টা {job['attempts']}/{qe.MAX_ATTEMPTS}): {e} "
+                                     f"— {job['retry_delay_seconds']} সেকেন্ড পর আবার চেষ্টা হবে, "
+                                     "বাকি queue চলবে")
+                    delay = job["retry_delay_seconds"]
+                else:
+                    job["status"] = f"⚠ DLQ: render ব্যর্থ — {job['alert_reason']}"
+                    delay = None
+                save_store(STORE)
+            if delay is not None:
+                t = threading.Timer(delay, run_render_job, args=(job_id,))
+                t.daemon = True; t.start()
+
+def resume_due_retries():
+    """Restart-এর পরও retry_wait item সময় হলে আবার চলবে (DLQ চলবে না)।"""
+    due = []
+    with LOCK:
+        for job in STORE["queue"]:
+            if (job.get("kind") == "render" and job.get("state") == "retry_wait"
+                    and qe.is_due(job)):
+                job["state"] = "queued"; due.append(job["id"])
+        if due: save_store(STORE)
+    for job_id in due:
+        threading.Thread(target=run_render_job, args=(job_id,), daemon=True).start()
+    return due
+
+def queue_summary():
+    return qe.queue_summary(STORE["queue"], STORE.get("publish_queue", []))
+
+def requeue_item(queue_name, item_id):
+    """DLQ/retry item হাতে আবার queue-তে (attempts/alert reset)।"""
+    with LOCK:
+        item = next((x for x in STORE.get(queue_name, []) if x["id"] == item_id), None)
+        if not item:
+            return None
+        qe.requeue(item)
+        if queue_name == "publish_queue":
+            item["status"] = "approved_ready"; item["note"] = "আবার queue-তে দেওয়া হয়েছে।"
+        else:
+            item["status"] = "আবার queue-তে দেওয়া হয়েছে"
+        save_store(STORE)
+    if queue_name == "queue" and item.get("kind") == "render":
+        threading.Thread(target=run_render_job, args=(item_id,), daemon=True).start()
+    return item
 
 def _remotion_render(proj, audio, props, out_mp4):
         # mixed audio (voice+ducked music) একটাই track হিসেবে render-এ যাবে
@@ -999,30 +1161,49 @@ def approve_batch(times=None, platform="both", project_ids=None):
             proj["stage"] = "final_ok"; proj["updated"] = now_str()
             item = {"id": uuid.uuid4().hex[:8], "project_id": proj["id"], "topic": proj["topic"],
                     "platform": platform, "publish_at": slot.strftime("%Y-%m-%d %H:%M"),
-                    "status": "approved_ready", "approved_at": now_str(), "note": ""}
+                    "status": "approved_ready", "approved_at": now_str(), "note": "",
+                    **qe.new_item_fields()}
             STORE["publish_queue"].append(item); made.append(item)
         STORE["publish_queue"].sort(key=lambda q: q["publish_at"])
         save_store(STORE)
     return made, times
+def _publish_attempt(q, conn):
+    """একটা publish item-এর চেষ্টা। ব্যর্থ হলে exception — retry/DLQ উপরে।"""
+    need = ["youtube", "facebook"] if q["platform"] == "both" else [q["platform"]]
+    missing = [n for n in need if not conn[n]]
+    if missing:
+        q["status"] = "ready_waiting_connection"; q["state"] = "waiting"
+        q["note"] = ("সময় হয়েছে, ভিডিও ready — কিন্তু " + "/".join(missing) +
+                     " এখনো যুক্ত নয়, তাই publish হয়নি। যুক্ত হলেই এই queue থেকে যাবে।")
+    else:
+        q["status"] = "ready_to_publish"; qe.apply_success(q)
+        q["note"] = "যুক্ত আছে, publisher চালু হলেই যাবে।"
+
 def publish_due_check():
-    """সময় হলে serially একটা করে: যুক্ত না থাকলে সৎভাবে ready-অপেক্ষা, ভুয়া publish নয়।"""
+    """সময় হলে serially একটা করে সফল item; একটা ব্যর্থ হলে retry/DLQ-তে সরিয়ে
+    পরের due item চলবে — পুরো queue আটকাবে না। যুক্ত না থাকলে সৎ ready-অপেক্ষা।"""
     now = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
     conn = publish_connected(); acted = []
     with LOCK:
         for q in sorted(STORE.get("publish_queue", []), key=lambda x: x["publish_at"]):
             if q["status"] != "approved_ready" or q["publish_at"] > now:
                 continue
-            need = ["youtube", "facebook"] if q["platform"] == "both" else [q["platform"]]
-            missing = [n for n in need if not conn[n]]
-            if missing:
-                q["status"] = "ready_waiting_connection"
-                q["note"] = ("সময় হয়েছে, ভিডিও ready — কিন্তু " + "/".join(missing) +
-                             " এখনো যুক্ত নয়, তাই publish হয়নি। যুক্ত হলেই এই queue থেকে যাবে।")
-            else:
-                q["status"] = "ready_to_publish"
-                q["note"] = "যুক্ত আছে, publisher চালু হলেই যাবে।"
-            acted.append(q)
-            break  # serial: একবারে একটা
+            if q.get("state") == "retry_wait" and not qe.is_due(q):
+                continue  # অপেক্ষার সময় হয়নি; বাকিরা চলুক
+            try:
+                _publish_attempt(q, conn)
+                acted.append(q)
+                break  # serial: একবারে একটা সফল/অপেক্ষমাণ item
+            except Exception as e:
+                qe.apply_failure(q, e)
+                if q["state"] == "dlq":
+                    q["status"] = "dlq"
+                    q["note"] = "⚠ DLQ: publish ব্যর্থ — " + q["alert_reason"]
+                else:
+                    q["note"] = (f"publish ব্যর্থ (চেষ্টা {q['attempts']}/{qe.MAX_ATTEMPTS}): {e} "
+                                 f"— {q['retry_delay_seconds']} সেকেন্ড পর আবার চেষ্টা হবে")
+                acted.append(q)
+                continue  # ব্যর্থ item সরলো, পরের due item এখনই চলবে
         if acted: save_store(STORE)
     return acted
 def _fmt_publish_queue():
@@ -1047,6 +1228,7 @@ def scheduler():
                     fired.add(key)
                     run_trigger(tr)
             publish_due_check()
+            resume_due_retries()
         except Exception:
             pass
         time.sleep(20)
@@ -1255,7 +1437,8 @@ def assistant_command(raw, confirmed=False):
     if _has(t, "render", "mp4 বানাও", "ভিডিও download"):
         if not last: return _reply("Render করার ভিডিও নেই।", action="render_none")
         job = {"id": uuid.uuid4().hex[:8], "kind": "render", "project_id": last["id"],
-               "topic": last["topic"], "status": "render চলছে…", "created": now_str()}
+               "topic": last["topic"], "status": "render queue-তে আছে", "created": now_str(),
+               **qe.new_item_fields()}
         with LOCK: STORE["queue"].insert(0, job); save_store(STORE)
         threading.Thread(target=run_render_job, args=(job["id"],), daemon=True).start()
         return _reply(f"🎞 “{last['topic'][:50]}” render শুরু করেছি। শেষ হলে MP4 download করা যাবে।",
@@ -1292,9 +1475,12 @@ def assistant_command(raw, confirmed=False):
             save_store(STORE)
         return _reply("✅ ভিডিও মুছে ফেলেছি।", action="project_deleted")
     if _has(t, "queue দেখাও", "কাজের লাইন", "queue list"):
-        if not STORE["queue"]: return _reply("Queue খালি। " + _fmt_publish_queue(), action="queue_list")
+        alerts = queue_summary()["alerts"]
+        alert_note = (" ⚠ Alert: " + "; ".join(
+            f"{a['topic'][:30]} — {a['reason'][:80]}" for a in alerts[:3]) + "।") if alerts else ""
+        if not STORE["queue"]: return _reply("Queue খালি। " + _fmt_publish_queue() + alert_note, action="queue_list")
         return _reply("Queue: " + " · ".join(f"{q['topic'][:30]} [{q['status']}]" for q in STORE["queue"][:6])
-                      + "। " + _fmt_publish_queue(), action="queue_list")
+                      + "। " + _fmt_publish_queue() + alert_note, action="queue_list")
     if _has(t, "trigger চালাও", "এখনই চালাও", "trigger run"):
         if not STORE["triggers"]: return _reply("Trigger নেই — আগে time সেট করো।", action="trigger_none")
         tr = next((x for x in STORE["triggers"] if x["time"] in times), STORE["triggers"][0])
@@ -1568,6 +1754,10 @@ def _gemini_tts(text, direction=None):
               f"শুরুতে {d.get('pause_before',0.2)} সেকেন্ড, বাক্যের ফাঁকে স্বাভাবিক বিরতি, "
               f"শেষে {d.get('pause_after',0.35)} সেকেন্ড বিরতি; {d.get('breath','ছোট বিরতিতে শ্বাস')}। "
               + (f"এই শব্দগুলোতে স্পষ্ট জোর দাও: {', '.join(d.get('emphasis') or [])}। " if d.get("emphasis") else "")
+              + (("পুরো script একটানা বলবে, scene অনুযায়ী emotion বদলাবে এই ক্রমে: "
+                  + " -> ".join(str(e) for e in d["scene_emotions"])
+                  + "; scene-এর ফাঁকে ছোট স্বাভাবিক বিরতি। ")
+                 if d.get("scene_emotions") else "")
               + "সংখ্যা ও ইংরেজি নাম পরিষ্কার উচ্চারণে, কোনো জড়তা/তোতলানো/অকারণ ফাঁক নয়, "
                 "রোবোটিক নয় — মানুষের মতো fluent, আত্মবিশ্বাসী।\nSCRIPT: " + text)
     # মূল voice Gemini AI Studio TTS; এক model quota/retire হলে পরের Gemini model
@@ -1632,10 +1822,13 @@ def voice_route_plan(proj=None):
                             "google-free": "Google free TTS (তুমি নিজে বেছেছো)",
                             "clone": "তোমার clone voice"}[route],
             "clone_engine_ready": clone["engine_ready"],
+            "mode": ("scene ধরে (clone hook/CTA আগে)" if clone["engine_ready"]
+                     else "পুরো script এক request-এ (quota বাঁচে, ধারাবাহিকতা থাকে)"),
             "on_failure": "থামবে — robotic Google voice দিয়ে চুপচাপ video হবে না; কারণ জানানো হবে"}
 
-def synth_speech(text, direction=None, allow_google_fallback=False):
-    text = re.sub(r"[*#`_>]", "", str(text or "")).strip()[:900]
+def synth_speech(text, direction=None, allow_google_fallback=False,
+                 max_chars=900):
+    text = re.sub(r"[*#`_>]", "", str(text or "")).strip()[:max_chars]
     if not text: raise ValueError("empty text")
     if direction is None:
         spoken, _ = vd.pronounce_text(text)
@@ -1708,13 +1901,15 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"app": APP_NAME, "time_dhaka": now_str(),
                 "providers": provider_status(STORE["settings"]["provider_order"]),
                 "styles": len(STYLES), "projects": len(STORE["projects"]),
-                "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"]), "assistant": True, "assistant_defaults": _defaults(), "rules": RULES, "duration_options": DURATION_OPTIONS, "voice": {"recognition": "bn-BD", "spoken_reply_default": True, "tts": "নির্দিষ্ট voice gate: clone/Gemini; quota শেষে থামে, robotic নয়", "voice_plan": voice_route_plan(), "loud_normalized": True, "clone": clone_engine_status(), "voice_styles": list(vd.VOICE_STYLES)}, "storage": storage.backend().status(), "instructions": {"stages": len(ins.STAGE_ORDER), "custom": len(_instr_store()["custom_instructions"]), "edited": list(_instr_store()["instruction_overrides"])}})
+                "triggers": len(STORE["triggers"]), "queue": len(STORE["queue"]),
+                "queue_summary": queue_summary(), "assistant": True, "assistant_defaults": _defaults(), "rules": RULES, "duration_options": DURATION_OPTIONS, "voice": {"recognition": "bn-BD", "spoken_reply_default": True, "tts": "নির্দিষ্ট voice gate: clone/Gemini; quota শেষে থামে, robotic নয়", "voice_plan": voice_route_plan(), "loud_normalized": True, "clone": clone_engine_status(), "voice_styles": list(vd.VOICE_STYLES)}, "storage": storage.backend().status(), "instructions": {"stages": len(ins.STAGE_ORDER), "custom": len(_instr_store()["custom_instructions"]), "edited": list(_instr_store()["instruction_overrides"])}})
         if path == "/api/topics":
             return self._send(200, {"topics": fetch_trending(),
                 "note": "Google Trends BD + Google News BD থেকে auto; আগের বিষয় repeat হবে না"})
         if path == "/api/publish-queue":
             return self._send(200, {"publish_queue": STORE.get("publish_queue", []),
-                                    "connected": publish_connected()})
+                                    "connected": publish_connected(),
+                                    "queue_summary": queue_summary()})
         if path == "/api/rules":
             return self._send(200, {"rules": RULES, "stages": ins.summary()})
         if path == "/api/instructions":
@@ -1792,6 +1987,12 @@ class H(BaseHTTPRequestHandler):
             except ValueError as e:
                 return self._send(400, {"error": str(e)})
             return self._send(200, {"stage": st})
+        m = re.match(r"^/api/(queue|publish_queue)/([\w-]+)/retry$", path)
+        if m:  # DLQ/retry item হাতে আবার queue-তে
+            item = requeue_item(m.group(1), m.group(2))
+            if not item:
+                return self._send(404, {"error": "item নেই"})
+            return self._send(200, {"item": item, "queue_summary": queue_summary()})
         if path == "/api/projects":
             topic = str(b.get("topic", "")).strip()
             if not topic:
@@ -1815,8 +2016,8 @@ class H(BaseHTTPRequestHandler):
                 return self._send(201, q)
             if m.group(2) == "queue-render":
                 job = {"id": uuid.uuid4().hex[:8], "kind": "render", "project_id": p["id"],
-                       "topic": p["topic"], "status": "render queue-তে আছে (Remotion)",
-                       "created": now_str()}
+                       "topic": p["topic"], "status": "render queue-তে আছে",
+                       "created": now_str(), **qe.new_item_fields()}
                 with LOCK:
                     STORE["queue"].insert(0, job); save_store(STORE)
                 if b.get("run"):
