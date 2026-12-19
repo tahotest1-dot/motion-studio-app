@@ -249,6 +249,7 @@ class PostgresBackend(_StoreLogic):
         }
         # Supabase pooler/direct দুটোতেই SSL লাগে; localhost test-এ নয়
         self._ssl = self.host not in ("localhost", "127.0.0.1", "")
+        self._ssl_unverified = False  # cert যাচাই ব্যর্থ হলে True হয় (নিচে দেখো)
         with self._tx() as con:
             for stmt in _schema(self.prefix).split(";"):
                 if stmt.strip():
@@ -258,15 +259,44 @@ class PostgresBackend(_StoreLogic):
             self._exec(con, "INSERT INTO motion_meta VALUES (%s,%s) "
                             "ON CONFLICT (key) DO NOTHING", ("backend", "postgres"))
 
+    def _ssl_context(self, verified=True):
+        import ssl
+        if not verified:
+            # Supabase pooler-এর cert Supabase-এর নিজস্ব CA দিয়ে সই করা,
+            # system default CA bundle-এ নেই — তাই default context-এ
+            # SSLCertVerificationError হয় (live v16-তে প্রমাণিত; n8n-ও
+            # একই কারণে DB_POSTGRESDB_SSL_REJECT_UNAUTHORIZED=false চালায়)।
+            # এখানে unverified শুধু DATABASE_URL-এর এই host-এর connection-এই
+            # ব্যবহার হয়, তাও প্রথমে verified চেষ্টা ব্যর্থ হলেই; encryption
+            # থাকে, শুধু cert-এর পরিচয় যাচাই হয় না। MOTION_DB_SSL_CA env-এ
+            # Supabase CA cert-এর path বসালে পুরো যাচাইসহই চলবে।
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            return ctx
+        ca = os.environ.get("MOTION_DB_SSL_CA", "").strip()
+        return ssl.create_default_context(cafile=ca or None)
+
     def _connect(self):
         if self._connect_fn:
             return self._connect_fn(**self._params)
         import pg8000
+        import ssl
         kw = dict(self._params, timeout=20)
-        if self._ssl:
-            import ssl
-            kw["ssl_context"] = ssl.create_default_context()
-        return pg8000.connect(**kw)
+        if not self._ssl:
+            return pg8000.connect(**kw)
+        if self._ssl_unverified:
+            kw["ssl_context"] = self._ssl_context(verified=False)
+            return pg8000.connect(**kw)
+        kw["ssl_context"] = self._ssl_context(verified=True)
+        try:
+            return pg8000.connect(**kw)
+        except ssl.SSLCertVerificationError:
+            # শুধু cert যাচাই ব্যর্থ হলেই unverified-এ নামো (কারণ উপরে);
+            # অন্য error (password/network) আগের মতোই উপরে যাবে।
+            self._ssl_unverified = True
+            kw["ssl_context"] = self._ssl_context(verified=False)
+            return pg8000.connect(**kw)
 
     def _tx(self):
         return _PgTx(self._connect())
@@ -300,6 +330,9 @@ class PostgresBackend(_StoreLogic):
     def status(self):
         meta = self._meta()
         return {"backend": "postgres", "host": self.host,
+                "ssl": ("unverified (Supabase CA default bundle-এ নেই)"
+                        if self._ssl_unverified else
+                        "verified" if self._ssl else "off (local)"),
                 "counts": self._counts(),
                 "migrated_from": meta.get("migrated_from"),
                 "note": ("External Postgres (Supabase) — redeploy/server "

@@ -142,5 +142,61 @@ except server.VoiceGateError as e:
           "robotic" in str(e) and len(calls) == 1,
           f"calls={len(calls)} err={e}")
 
+# SSL: Supabase pooler cert default CA-তে যাচাই ব্যর্থ হলে unverified fallback
+import ssl as _ssl
+import types as _types
+import storage as _storage
+
+_ssl_calls = []
+class _FakeCon:
+    def cursor(self): raise AssertionError("connect-এর পর cursor লাগবে না")
+    def commit(self): pass
+    def rollback(self): pass
+    def close(self): pass
+
+def _fake_pg_connect(**kw):
+    _ssl_calls.append(kw.get("ssl_context"))
+    if len(_ssl_calls) == 1:
+        raise _ssl.SSLCertVerificationError("unable to get local issuer certificate")
+    return _FakeCon()
+
+_fake_pg8000 = _types.ModuleType("pg8000")
+_fake_pg8000.connect = _fake_pg_connect
+_real_pg8000 = sys.modules.get("pg8000")
+sys.modules["pg8000"] = _fake_pg8000
+try:
+    _be = object.__new__(_storage.PostgresBackend)
+    _be.host = "aws-1-ap-southeast-1.pooler.supabase.com"
+    _be._params = {"user": "u", "password": "p", "host": _be.host,
+                   "port": 5432, "database": "postgres"}
+    _be._connect_fn = None
+    _be._ssl = True
+    _be._ssl_unverified = False
+    _con = _be._connect()
+    check("SSL cert যাচাই ব্যর্থ হলে unverified-এ connect হয়",
+          _con is not None and len(_ssl_calls) == 2
+          and _ssl_calls[0].verify_mode == _ssl.CERT_REQUIRED
+          and _ssl_calls[1].verify_mode == _ssl.CERT_NONE
+          and _ssl_calls[1].check_hostname is False)
+    _be._connect()
+    check("পরের connect সরাসরি unverified (আবার ব্যর্থ চেষ্টা নয়)",
+          len(_ssl_calls) == 3
+          and _ssl_calls[2].verify_mode == _ssl.CERT_NONE)
+    # অন্য error unverified দিয়ে ঢাকা পড়বে না
+    def _bad_password(**kw):
+        raise RuntimeError("password authentication failed")
+    _fake_pg8000.connect = _bad_password
+    _be._ssl_unverified = False
+    try:
+        _be._connect()
+        check("password error unverified দিয়ে ঢাকা নয়", False, "exception আসেনি")
+    except RuntimeError:
+        check("password error unverified দিয়ে ঢাকা নয়", True)
+finally:
+    if _real_pg8000 is not None:
+        sys.modules["pg8000"] = _real_pg8000
+    else:
+        sys.modules.pop("pg8000", None)
+
 print(f"\n{sum(1 for _, ok in results if ok)}/{len(results)} pass")
 sys.exit(0 if all(ok for _, ok in results) else 1)
