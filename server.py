@@ -2814,6 +2814,36 @@ def _gemini_tts(text, direction=None):
                     "চেষ্টা করে quota পোড়ানো হয়নি, quota reset হলে আবার হবে।")
     raise last
 
+def _cartesia_tts(text, direction=None):
+    """Cartesia Sonic TTS (CARTESIA_API_KEY env থাকলে)। Default ছেলেদের voice
+    (Daniel - Modern Assistant); CARTESIA_VOICE_ID env দিয়ে বদলানো যায়।"""
+    key = os.environ.get("CARTESIA_API_KEY", "").strip().strip('"').strip("'").strip()
+    if not key: raise ValueError("no cartesia key (CARTESIA_API_KEY env নেই)")
+    voice_id = os.environ.get("CARTESIA_VOICE_ID",
+                              "47c38ca4-5f35-497b-b1a3-415245fb35e1").strip()
+    model = os.environ.get("CARTESIA_MODEL", "sonic-3.5").strip()
+    payload = {"model_id": model, "transcript": text,
+               "voice": {"mode": "id", "id": voice_id},
+               "output_format": {"container": "mp3", "sample_rate": 44100,
+                                 "bit_rate": 128000},
+               "language": "bn"}
+    req = urllib.request.Request(
+        "https://api.cartesia.ai/tts/bytes",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json",
+                 "Authorization": "Bearer " + key,
+                 "Cartesia-Version": "2026-03-01",
+                 "User-Agent": "MotionKarigor/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            audio = r.read()
+    except urllib.error.HTTPError as e:
+        body = e.read(500).decode("utf-8", "ignore") if e.fp else ""
+        raise HttpJsonError(e.code, re.sub(r"\s+", " ", body)[:200]) from None
+    if len(audio) < 500: raise ValueError("cartesia tts empty")
+    return audio, "audio/mpeg", f"cartesia-tts model={model} voice={voice_id[:8]}"
+
+
 def _google_tts(text, direction=None):
     # free, key লাগে না; লম্বা লেখা টুকরো করে সবগুলো জোড়া (নীরব কাটা নয়)
     chunks, cur = [], ""
@@ -2847,7 +2877,7 @@ def fixed_voice_route():
     """Settings-এ বেছে রাখা নির্দিষ্ট voice route (default Gemini TTS)।
     'google-free' শুধু তাহসান নিজে বাছলেই; quota শেষে নিজে থেকে নয়।"""
     route = str((STORE.get("settings") or {}).get("fixed_voice") or "gemini").lower()
-    return route if route in ("gemini", "google-free", "clone") else "gemini"
+    return route if route in ("gemini", "google-free", "clone", "cartesia") else "gemini"
 
 def voice_route_plan(proj=None):
     """Video তৈরির আগেই স্পষ্ট: কোন route-এ voice আসবে, ব্যর্থ হলে কী হবে।
@@ -2863,10 +2893,13 @@ def voice_route_plan(proj=None):
         warning = "⚠ Gemini voice বাছা আছে কিন্তু GEMINI_API_KEY নেই — voice থামবে।"
     elif route == "google-free":
         warning = "Google free voice তুমি নিজে বেছেছো — মান Gemini-র চেয়ে কম হতে পারে।"
+    elif route == "cartesia" and not os.environ.get("CARTESIA_API_KEY", "").strip():
+        warning = "⚠ Cartesia voice বাছা আছে কিন্তু CARTESIA_API_KEY নেই — Render Environment-এ key বসাতে হবে, নাহলে voice থামবে।"
     return {"fixed_voice": route,
             "route_label": {"gemini": "Gemini TTS (Google AI Studio)",
                             "google-free": "Google free TTS (তুমি নিজে বেছেছো)",
-                            "clone": "তোমার clone voice"}[route],
+                            "clone": "তোমার clone voice",
+                            "cartesia": "Cartesia Voice (ছেলেদের voice)"}[route],
             "clone_engine_ready": clone["engine_ready"],
             "warning": warning,
             "mode": ("scene ধরে (clone hook/CTA আগে)" if clone["engine_ready"]
@@ -2900,6 +2933,8 @@ def synth_speech(text, direction=None, allow_google_fallback=False,
         fns = (_clone_tts,)
     elif route == "google-free":
         fns = (_google_tts,)  # তাহসান নিজে বেছেছে — সবসময় এটাই
+    elif route == "cartesia":
+        fns = (_cartesia_tts,)  # তাহসান নিজে বেছেছে — key না থাকলে থামবে
     elif allow_google_fallback and os.environ.get("MOTION_ALLOW_GOOGLE_FALLBACK") == "1":
         fns = (_gemini_tts, _google_tts)  # শুধু স্পষ্ট অনুমতি/env থাকলে
     else:
@@ -4026,9 +4061,9 @@ class H(BaseHTTPRequestHandler):
                     return self._send(400, {"error": "section_order-এ অজানা section আছে"})
                 updates["section_order"] = [str(x) for x in order]
             if "fixed_voice" in b:
-                if b["fixed_voice"] not in ("gemini", "google-free", "clone"):
+                if b["fixed_voice"] not in ("gemini", "google-free", "clone", "cartesia"):
                     return self._send(400, {"error": "fixed_voice হতে হবে "
-                                            "gemini/google-free/clone"})
+                                            "gemini/cartesia/google-free/clone"})
                 updates["fixed_voice"] = b["fixed_voice"]
             with LOCK:
                 STORE["settings"].update(updates)
