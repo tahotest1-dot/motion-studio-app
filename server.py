@@ -259,6 +259,15 @@ def default_store():
                          "style_order": [s["id"] for s in STYLES],
                          "section_order": ["new", "projects", "editor", "voice", "triggers", "queue", "ai"]}}
 
+def _normalize_store(d):
+    base = default_store(); base.update(d)
+    base["settings"] = {**default_store()["settings"],
+                        **(d.get("settings") or {})}
+    for k, v in default_store().items():
+        if not isinstance(base.get(k), type(v)):
+            base[k] = v
+    return base
+
 def load_store():
     # v15: SQLite/Postgres থেকে; পুরনো data/store.json থাকলে প্রথমবার migrate হয়
     # (storage.backend())। DB খালি হলে default। Load ব্যর্থ হলে খালি store
@@ -271,24 +280,48 @@ def load_store():
         STORE_LOAD_ERROR = f"{type(e).__name__}: {e}"[:300]
         d = None
     if isinstance(d, dict):
-        base = default_store(); base.update(d)
-        base["settings"] = {**default_store()["settings"], **(d.get("settings") or {})}
-        for k, v in default_store().items():
-            if not isinstance(base.get(k), type(v)):
-                base[k] = v
-        return base
+        return _normalize_store(d)
     return default_store()
 
 def save_store(store):
-    """এক transaction-এ save। Load ব্যর্থ/conflict হলে storage save
-    আটকায় (data overwrite নয়) — সেই StorageLoadError/Conflict এখানে
-    ধরা হয়: endpoint crash নয়, কিন্তু চুপচাপ সফলও নয়; কারণটা
-    STORE_SAVE_ERROR-এ থাকে, status/bootstrap-এর storage warning-এ
-    সৎভাবে দেখায়। Return True/False।"""
-    global STORE_SAVE_ERROR
+    """এক transaction-এ save। Load ব্যর্থ হলে storage save আটকায়
+    (data overwrite নয়)। Version conflict হলে (অন্য instance/process
+    মাঝখানে save করেছে, যেমন redeploy-এর পুরনো copy) নিরাপদ recovery:
+    DB থেকে fresh store আবার load করে তার projects/queue-সহ সব নতুন
+    data অক্ষত রেখে শুধু in-memory settings (fixed_voice-সহ) মিশিয়ে
+    একবার retry। সফল হলে global STORE-ও fresh+merged অবস্থায় আসে,
+    যাতে Cartesia-র মতো settings পছন্দ Gemini-তে ফিরে না যায়।
+    Retry-ও ব্যর্থ হলে কারণ STORE_SAVE_ERROR-এ থাকে, status/bootstrap-এর
+    storage warning-এ সৎভাবে দেখায়। Return True/False।"""
+    global STORE, STORE_SAVE_ERROR
     try:
         storage.backend().save(store)
-    except (storage.StorageLoadError, storage.StorageConflictError) as e:
+    except storage.StorageConflictError as conflict:
+        try:
+            fresh_raw = storage.backend().load()
+            if not isinstance(fresh_raw, dict):
+                raise storage.StorageLoadError(
+                    "conflict-এর পর DB থেকে fresh store পাওয়া যায়নি")
+            fresh = _normalize_store(fresh_raw)
+            mem_settings = store.get("settings") \
+                if isinstance(store, dict) else None
+            if isinstance(mem_settings, dict) and mem_settings:
+                fresh["settings"].update(copy.deepcopy(mem_settings))
+            storage.backend().save(fresh)  # একবারই retry
+        except (storage.StorageLoadError,
+                storage.StorageConflictError) as e:
+            STORE_SAVE_ERROR = f"{type(e).__name__}: {e}"[:300]
+            print(f"[storage] save আটকানো: {STORE_SAVE_ERROR}",
+                  file=sys.stderr)
+            return False
+        # global STORE in-place বদলাও: অন্য thread/closure-এর ধরে রাখা
+        # reference-ও নতুন অবস্থা দেখবে; caller-এর dict-ও মেলাও।
+        STORE.clear(); STORE.update(copy.deepcopy(fresh))
+        if isinstance(store, dict) and store is not STORE:
+            store.clear(); store.update(copy.deepcopy(fresh))
+        print(f"[storage] conflict recovery সফল: {conflict}",
+              file=sys.stderr)
+    except storage.StorageLoadError as e:
         STORE_SAVE_ERROR = f"{type(e).__name__}: {e}"[:300]
         print(f"[storage] save আটকানো: {STORE_SAVE_ERROR}", file=sys.stderr)
         return False
